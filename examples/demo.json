@@ -1,0 +1,32 @@
+{
+  "schema_version": "1",
+  "project": "demo",
+  "title": "校验并修复分页偏移计算",
+  "global_constraints": [
+    "保持公开函数签名与返回结构不变",
+    "不引入第三方依赖，测试仅使用隔离的合成输入"
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "修正超出总页数时的分页边界处理",
+      "goal": "为越界页码补充单元测试，并在分页工具中修正偏移量与空结果判断",
+      "allowed_files": [
+        "src/pagination.py",
+        "tests/test_pagination.py"
+      ],
+      "acceptance": [
+        "有效页码返回对应切片与总数，越界页码返回空列表且不抛异常",
+        "page 小于 1 或 page_size 小于 1 时抛出 ValueError"
+      ],
+      "regression_tests": [
+        "tests/test_pagination.py"
+      ],
+      "test_suite": "unit",
+      "test_args": [
+        "tests.test_pagination",
+        "-v"
+      ]
+    }
+  ]
+}

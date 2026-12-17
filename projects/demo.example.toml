@@ -1,0 +1,13 @@
+name = "demo"
+workspace = "/path/to/demo"
+max_revisions = 2
+test_timeout_sec = 300
+untracked_max_mb = 10
+diff_max_bytes = 200000
+generated_files = ["uv.lock", "pnpm-lock.yaml"]
+default_suite = "unit"
+final_suites = ["full"]
+
+[test_suites]
+unit = ["python", "-m", "unittest"]
+full = ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]

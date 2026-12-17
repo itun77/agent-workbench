@@ -1,0 +1,66 @@
+[runners.claude_cli]
+type = "subprocess"
+cmd = []
+model_args = []
+default_model = ""
+output_mode = "stdout"
+quota_patterns = ["rate limit", "usage limit", "quota", "429"]
+
+[runners.claude_cli.step_args]
+implement = []
+review = []
+
+[runners.codex_cli]
+protocol = "codex"
+type = "subprocess"
+# exec 非交互运行，忽略用户配置时也要显式选择 Windows 沙箱。
+cmd = [
+    "codex", "exec", "--ignore-user-config",
+    "-c", "approval_policy=never", "-c", "windows.sandbox=mxc",
+    "{model_args}", "{step_args}", "-o", "{final_file}", "-"
+]
+model_args = ["-m", "{model}"]
+default_model = ""
+output_mode = "final_file"
+quota_patterns = ["rate limit", "insufficient_quota", "429"]
+
+[runners.codex_cli.step_args]
+implement = ["--sandbox", "workspace-write", "--ephemeral"]
+review = ["--sandbox", "read-only", "--ephemeral"]
+
+[runners.agy_cli]
+type = "subprocess"
+protocol = "agy"
+cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "{model_args}", "{step_args}"]
+model_args = ["--model", "{model}"]
+default_model = "gemini-4-neon-medium"
+output_mode = "stdout"
+quota_patterns = ["quota exceeded", "rate limit", "resource_exhausted", "429"]
+
+[runners.agy_cli.step_args]
+implement = ["--mode", "auto", "--sandbox"]
+review = []
+
+[profiles.neon]
+implement = {runner = "agy_cli", model = "gemini-4-neon-medium"}
+review = {runner = "codex_cli", model = "gpt-6.3-astra"}
+
+[profiles.codex]
+implement = {runner = "codex_cli", model = "gpt-6.3-astra"}
+review = {runner = "codex_cli", model = "gpt-6.3-astra"}
+
+[runners.gui_manual]
+type = "manual"
+default_model = ""
+
+[roles.implement]
+runner = "gui_manual"
+model = ""
+prompt = "prompts/implement.md"
+timeout_sec = 1800
+
+[roles.review]
+runner = "gui_manual"
+model = ""
+prompt = "prompts/review.md"
+timeout_sec = 900

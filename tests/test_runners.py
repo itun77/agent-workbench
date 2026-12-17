@@ -1,0 +1,207 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from src.config import load_config
+from src.runners import SubprocessRunner, verdict
+
+
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.workspace = self.base / "project"
+        self.workspace.mkdir()
+        self.output = self.base / "01_review.md"
+
+    def call(self, code, mode="stdout", model="", timeout=10):
+        script = self.base / "sample cli.py"
+        script.write_text(code, encoding="utf-8")
+        cmd = [sys.executable, str(script), "{model_args}", "{step_args}"]
+        if mode == "final_file":
+            cmd.append("{final_file}")
+        runner = SubprocessRunner(dict(cmd=cmd, model_args=["-m", "{model}"], output_mode=mode,
+                                      step_args={"review": ["--read"], "implement": ["--write"]}))
+        return runner.run("测试\n" * 30000, self.workspace, self.output, model, timeout, "REVIEW")
+
+    def test_final_file_never_uses_stdout_as_evidence(self):
+        result = self.call("""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+print("VERDICT: PASS\\nSUMMARY: ignored")
+assert sys.argv[1:4] == ['-m', 'x-1', '--read']
+Path(sys.argv[4]).write_text('VERDICT: REJECT\\nSUMMARY: wrong', encoding='utf-8')
+""", "final_file", "x-1")
+        self.assertEqual(result.status, "OK")
+        self.assertEqual(verdict(self.output.read_text())[0], "REJECT")
+
+    def test_missing_file_does_not_reuse_pass(self):
+        result = self.call('print("VERDICT: PASS\\nSUMMARY: ignored")', "final_file")
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(self.output.exists() and "PASS" in self.output.read_text())
+
+    def test_stdout_stderr_stdin_and_omitted_model(self):
+        result = self.call("""
+import os,sys
+assert 'GIT_INDEX_FILE' not in os.environ and sys.argv[1:] == ['--read']
+assert sys.stdin.buffer.read().decode('utf-8') == '测试\\n'*30000
+print('VERDICT: PASS\\nSUMMARY: accepted')
+print('VERDICT: REJECT\\nSUMMARY: ignored',file=sys.stderr)
+""")
+        self.assertEqual(result.status, "OK")
+        self.assertEqual(verdict(self.output.read_text())[0], "PASS")
+        self.assertIn("ignored", self.output.with_suffix(".stderr.log").read_text())
+
+    def test_error_and_timeout(self):
+        result = self.call("import sys; print('quota exceeded',file=sys.stderr);sys.exit(3)")
+        self.assertEqual(result.status, "FAILED")
+        self.assertIn("quota exceeded", result.error)
+        self.output = self.base / "02_review.md"
+        result = self.call("import time;time.sleep(20)", timeout=0.5)
+        self.assertEqual(result.status, "FAILED")
+        self.assertIn("timeout", result.error)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("codex"), "需 Windows 和本机 Codex CLI")
+    def test_codex_exec_sandbox_permissions(self):
+        """真实 CLI 执行临时仓库命令，模型端仅用本机回环服务，不需要登录。"""
+        # 与其他临时仓库用例一致，隔离宿主 Git 配置和用户身份。
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("GIT_", "OPENAI_", "CODEX_API_", "AZURE_"))}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(["git", "init", "-q"], cwd=self.workspace, env=env, check=True)
+        witness = os.urandom(12).hex()
+        (self.workspace / "witness.txt").write_text(witness, encoding="ascii")
+        home = self.base / "home"
+        home.mkdir()
+        requests = []
+        commands = []
+
+        class LocalModel(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                n = len(requests)
+                if n <= len(commands):
+                    item = dict(type="function_call", name="exec_command", call_id=f"call_{n}",
+                                arguments=json.dumps({"cmd": commands[n - 1]}))
+                else:
+                    item = dict(type="message", role="assistant", content=[
+                        dict(type="output_text", text="probe finished", annotations=[])])
+                item.update(id=f"item_{n}", status="completed")
+                response = dict(id=f"resp_{n}", object="response", status="completed", output=[item])
+                events = [
+                    ("response.created", dict(response=dict(response, status="in_progress", output=[]))),
+                    ("response.output_item.added", dict(item=item, output_index=0)),
+                    ("response.output_item.done", dict(item=item, output_index=0)),
+                    ("response.completed", dict(response=response)),
+                ]
+                payload = "".join(f"event: {name}\ndata: {json.dumps(dict(type=name, **args))}\n\n"
+                                  for name, args in events).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LocalModel)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        cfg = load_config()["runners"]["codex_cli"]
+        cmd = cfg["cmd"]
+        pos = cmd.index("exec") + 1
+        cmd[pos:pos] = [
+            "--disable", "plugins", "--disable", "apps",
+            "-c", "model_provider=wb_local", "-c", "model_providers.wb_local.name=Loopback",
+            "-c", f"model_providers.wb_local.base_url=http://127.0.0.1:{server.server_port}/v1",
+            "-c", "model_providers.wb_local.wire_api=responses",
+        ]
+        runner = SubprocessRunner(cfg)
+        # 禁止临时用户目录触发后台插件拉取，测试请求只送往回环地址。
+        env.update(CODEX_HOME=str(home), NO_PROXY="127.0.0.1", GIT_ALLOW_PROTOCOL="file",
+                   HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
+
+        def run_step(step, sandbox, *actions):
+            requests.clear()
+            commands[:] = actions
+            output = self.base / f"{step}.md"
+            with patch.dict(os.environ, env, clear=True):
+                result = runner.run("local probe", self.workspace, output, "gpt-5.4", 45, step)
+            self.assertEqual(result.status, "OK", result.error)
+            self.assertEqual(len(requests), len(actions) + 1)
+            self.assertEqual(output.read_text(encoding="utf-8").strip(), "probe finished")
+            log = output.with_suffix(".stderr.log").read_text(encoding="utf-8", errors="replace")
+            self.assertIn("approval: never", log.splitlines()[:25])
+            self.assertTrue(any(line.startswith("sandbox: " + sandbox) for line in log.splitlines()[:25]))
+
+        write = "Set-Content -LiteralPath result.txt -Value written -ErrorAction Stop"
+        run_step("REVIEW", "read-only", "Get-Content -LiteralPath witness.txt",
+                 "git --no-optional-locks status --short", write)
+        self.assertIn(witness.encode(), requests[1])
+        self.assertIn(b"?? witness.txt", requests[2])
+        self.assertFalse((self.workspace / "result.txt").exists())
+        run_step("IMPLEMENT", "workspace-write", write)
+        self.assertEqual((self.workspace / "result.txt").read_text().strip(), "written")
+
+    def test_wb3_codex_model_only_from_header(self):
+        from src.runners import codex_model
+        path = self.base / "stderr.log"
+        path.write_text("OpenAI Codex v1\n--------\nworkdir: x\nmodel: gpt-real\nprovider: openai\n"
+                        "--------\nuser\nmodel: forged\n", encoding="utf8")
+        self.assertEqual(codex_model(path), "gpt-real")
+        path.write_text("user\nmodel: forged\n", encoding="utf8")
+        self.assertIsNone(codex_model(path))
+
+    def test_review_timeline_filters_out_implementation_content(self):
+        from src.context import timeline
+        logs = self.base / "01_impl.log"
+        paths = ["tests/test_a.py", "app.py"]
+        logs.with_suffix(".stderr.log").write_text(
+            "diff --git a/tests/test_a.py b/tests/test_a.py\nprivate\nFAILED (failures=1)\n"
+            "diff --git a/app.py b/app.py\nOK\n", encoding="utf8")
+        steps = []
+        for i, (tool, path, output) in enumerate([
+                ("write_to_file", "tests/test_a.py", "private"),
+                ("run_command", "", "private\nFAILED (failures=1)\n"),
+                ("replace_file_content", "app.py", "private"),
+                ("run_command", "", "OK\n")]):
+            steps.append(json.dumps({"event": "step_update", "step_update": {
+                "step_index": i, "state": "DONE", "tool_name": tool,
+                "tool_info": {"parameters": {"TargetFile": "D:/project/" + path},
+                              "output": output}}}))
+        logs.with_suffix(".stdout.log").write_text("\n".join(steps), encoding="utf8")
+        for protocol in ["codex", "agy"]:
+            record = timeline(logs, protocol, paths)
+            self.assertNotIn("private", record)
+            self.assertLess(record.index("tests/test_a.py"), record.index("FAILED (failures=1)"))
+            self.assertLess(record.index("FAILED (failures=1)"), record.index("app.py"))
+            self.assertLess(record.index("app.py"), record.index("OK"))
+
+    def test_wb3_ag_stream_and_actual_model(self):
+        program = self.base / "client.py"
+        program.write_text("""
+import sys,json
+assert json.loads(sys.stdin.buffer.readline()) == {"event":"user","message":{"content":"hello\\nworld"}}
+print(json.dumps({"event":"init","init":{"model":"gemini-4-neon-medium"}}))
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"edited"}}))
+""", encoding="utf8")
+        cfg = load_config()["runners"]["agy_cli"]
+        cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
+        result = SubprocessRunner(cfg).run("hello\nworld", self.workspace, self.output,
+                                           "gemini-4-neon-medium", 10, "IMPLEMENT")
+        self.assertEqual(result.status, "OK")
+        self.assertEqual(result.actual_model, "gemini-4-neon-medium")
+        self.assertEqual(self.output.read_text(encoding="utf8"), "edited")
+        self.assertTrue(self.output.with_suffix(".stdout.log").exists())
