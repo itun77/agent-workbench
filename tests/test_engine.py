@@ -539,3 +539,56 @@ full = {argv(final)}
             self.execute(profile="codex")
         self.execute("abort")
         self.assertEqual(self.init()["role_overrides"], {})
+
+    def test_agy_review_uses_isolated_copy_and_blocks_copy_mutation(self):
+        self.put("secret.local", "ignored-secret")
+        (self.engine / "config.local.toml").write_text(
+            '[profiles.agy_review]\n'
+            'implement = {runner = "codex_cli", model = "gpt-6.3-astra"}\n'
+            'review = {runner = "agy_cli", model = "gemini-4-neon-medium"}\n',
+            encoding="utf-8",
+        )
+        self.init()
+        seen = []
+        mutate_first = [True]
+
+        class CopyCheckRunner:
+            def factory(self_inner, name, config):
+                self_inner.name = name
+                return self_inner
+
+            def run(self_inner, prompt, workdir, output_file, model, timeout_sec, step):
+                if step == "IMPLEMENT":
+                    self.put("a.txt", "fixed")
+                    output_file.write_text("done", encoding="utf-8")
+                    return RunResult("OK", 0, output_file, 0.1)
+                seen.append({
+                    "workdir": workdir,
+                    "is_real": workdir.resolve() == self.root.resolve(),
+                    "has_git": (workdir / ".git").exists(),
+                    "has_ignored": (workdir / "secret.local").exists(),
+                    "content": (workdir / "a.txt").read_text(encoding="utf-8"),
+                })
+                if mutate_first[0]:
+                    mutate_first[0] = False
+                    (workdir / "a.txt").write_text("tampered", encoding="utf-8")
+                output_file.write_text(PASS, encoding="utf-8")
+                return RunResult("OK", 0, output_file, 0.1)
+
+        runner = CopyCheckRunner()
+        s = Engine(self.engine, runner.factory).execute(self.rid, "run", profile="agy_review")
+        self.assertEqual(s["status"], "PAUSED")
+        self.assertEqual(s["pause_reason"], "review_mutated_workspace")
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0]["is_real"])
+        self.assertFalse(seen[0]["has_git"])
+        self.assertFalse(seen[0]["has_ignored"])
+        self.assertEqual(seen[0]["content"], "fixed")
+        self.assertFalse(seen[0]["workdir"].exists())
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "fixed")
+
+        # 重审不改副本时可正常完成
+        s = Engine(self.engine, runner.factory).execute(self.rid, "run", from_step="review")
+        self.assertEqual(s["status"], "DONE")
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(seen[1]["workdir"].exists())

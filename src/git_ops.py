@@ -86,6 +86,35 @@ def _tree(tree):
     return tree
 
 
+def tree_fingerprint(root: Path):
+    """计算导出目录中全部条目（含目录、链接和文件内容）的摘要。"""
+    digest = hashlib.sha256()
+    for base, dirs, files in os.walk(root):
+        dirs.sort()
+        files.sort()
+        base_path = Path(base)
+        rel_dir = base_path.relative_to(root).as_posix()
+        digest.update(f"D\0{rel_dir}\0".encode("utf-8", errors="surrogateescape"))
+        for name in list(dirs):
+            path = base_path / name
+            if is_link(path.lstat()):
+                dirs.remove(name)
+                rel = path.relative_to(root).as_posix()
+                digest.update(f"L\0{rel}\0{os.readlink(path)}\0".encode("utf-8", errors="surrogateescape"))
+        for name in files:
+            path = base_path / name
+            rel = path.relative_to(root).as_posix()
+            info = path.lstat()
+            if is_link(info):
+                digest.update(f"L\0{rel}\0{os.readlink(path)}\0".encode("utf-8", errors="surrogateescape"))
+            else:
+                digest.update(f"F\0{rel}\0{info.st_size}\0".encode("utf-8", errors="surrogateescape"))
+                with path.open("rb") as stream:
+                    while chunk := stream.read(65536):
+                        digest.update(chunk)
+    return digest.hexdigest()
+
+
 class Snapshots:
     def __init__(self, repo: Repository, run: Path, max_mb: int):
         self.repo = repo
@@ -175,6 +204,16 @@ class Snapshots:
         stats = self._git("diff", "--stat", before, after, "--", *auto) if auto else b""
         return body, stats
 
+    def _export_index(self, index, workspace, label):
+        for row in _paths(self.repo.git("ls-files", "-s", "-z", index=index)):
+            info, path = row.split("\t", 1)
+            name = Path(path).name.casefold()
+            if (not info.startswith(("100644 ", "100755 ")) or
+                    (name.startswith(".env") and name != ".env.example") or
+                    name.startswith("credentials") or name.endswith((".pem", ".key", ".p12", ".pfx"))):
+                raise ValueError(f"{label}不允许链接或敏感文件 {path}")
+        self.repo.git("checkout-index", "--all", "--prefix=" + workspace.as_posix() + "/", index=index)
+
     def regression_copy(self, start, candidate, tests, temp):
         """在独立索引合成起点代码和新版测试，仅往临时目录写文件。"""
         index = temp / "control.index"
@@ -183,15 +222,17 @@ class Snapshots:
         self.repo.git("read-tree", _tree(start), index=index)
         self.repo.git("restore", "--staged", "--source=" + _tree(candidate), "--", *tests, index=index)
         tree = self.repo.git("write-tree", index=index).decode().strip()
-        for row in _paths(self.repo.git("ls-files", "-s", "-z", index=index)):
-            info, path = row.split("\t", 1)
-            name = Path(path).name.casefold()
-            if (not info.startswith(("100644 ", "100755 ")) or
-                    (name.startswith(".env") and name != ".env.example") or
-                    name.startswith("credentials") or name.endswith((".pem", ".key", ".p12", ".pfx"))):
-                raise ValueError(f"对照副本不允许链接或敏感文件 {path}")
-        self.repo.git("checkout-index", "--all", "--prefix=" + workspace.as_posix() + "/", index=index)
+        self._export_index(index, workspace, "对照副本")
         return workspace, tree
+
+    def review_copy(self, target, temp):
+        """导出无 .git 的临时审查副本，避免非硬只读执行器直接操作真实工作区。"""
+        index = temp / "review.index"
+        workspace = temp / "review"
+        workspace.mkdir()
+        self.repo.git("read-tree", _tree(target), index=index)
+        self._export_index(index, workspace, "审查副本")
+        return workspace
 
     def restore_files(self, target, paths):
         if paths:

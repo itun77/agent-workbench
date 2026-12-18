@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -15,6 +16,27 @@ from .context import tail
 from .git_ops import child_env
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*?(?:\x07|\x1b\\))")
+
+AGY_REVIEW_SETTINGS = {
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "allowNonWorkspaceAccess": False,
+    "permissions": {
+        "deny": ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"],
+    },
+}
+
+# agy 的 init.tools 与运行时 step_update.tool_name 命名并不完全一致（如 view_file 与 read_file），
+# 显式维护只读白名单与写入工具集合作为 stream-json 绊线审计。
+AGY_READONLY_TOOLS = frozenset({
+    "read_file", "view_file", "list_dir", "find_by_name", "grep_search",
+    "read_resource", "list_resources", "list_permissions", "list_plugin_accounts",
+})
+
+AGY_WRITE_TOOLS = frozenset({
+    "edit_file", "write_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "sed_file", "notebook_edit", "delete_knowledge",
+})
 
 
 @dataclass
@@ -40,8 +62,6 @@ def route(config, overrides, role, runner=None, model=None):
     backend = config["runners"].get(name)
     if not backend or not backend.get("cmd", True):
         raise ValueError(f"Runner 未启用 {name}")
-    if backend.get("protocol") == "agy" and role != "implement":
-        raise ValueError("Antigravity 仅用于实施，审查需只读执行器")
     if model is None:
         model = (previous["model"] if name == previous["runner"]
                  else backend.get("default_model", ""))
@@ -86,18 +106,36 @@ def codex_model(path: Path):
     return None
 
 
-def agy_result(stdout, output):
+def agy_result(stdout, output, step="IMPLEMENT"):
     model = result = None
+    review = step.upper() == "REVIEW"
     with stdout.open(encoding="utf-8") as stream:
         for line in stream:
+            if not line.strip():
+                continue
             item = json.loads(line)
             if not isinstance(item, dict):
                 raise ValueError("无效 agy 事件")
+            if item.get("denied_actions"):
+                raise ValueError(f"agy 存在被拒绝的动作 {item['denied_actions']}")
             if item.get("event") == "init":
                 init = item.get("init")
                 if isinstance(init, dict) and init.get("model"):
                     model = init["model"]
                     check_model(model)
+            elif item.get("event") == "step_update":
+                update = item.get("step_update")
+                if review and isinstance(update, dict):
+                    if update.get("subagent_info") is not None or item.get("subagent_info") is not None:
+                        raise ValueError("agy 审查不允许调用子代理")
+                    tool = update.get("tool_name")
+                    state = update.get("state")
+                    if tool:
+                        if tool in AGY_WRITE_TOOLS:
+                            raise ValueError(f"agy 审查尝试调用写入工具 {tool}")
+                        if tool not in AGY_READONLY_TOOLS and state not in (
+                                "ACTIVE", "RUNNING", "ERROR", "FAILED", "DENIED", "CANCELLED"):
+                            raise ValueError(f"agy 审查调用了非只读工具 {tool} ({state})")
             elif item.get("event") == "result":
                 if result is not None:
                     raise ValueError("agy 单次执行出现多个结果")
@@ -105,6 +143,8 @@ def agy_result(stdout, output):
     if not isinstance(result, dict) or result.get("status") != "SUCCESS":
         error = result.get("error") if isinstance(result, dict) else "未返回结果"
         raise ValueError(f"agy 执行失败 {error}")
+    if result.get("denied_actions"):
+        raise ValueError(f"agy 存在被拒绝的动作 {result['denied_actions']}")
     if not isinstance(result.get("response"), str):
         raise ValueError("agy 缺少最终消息")
     with output.open("x", encoding="utf-8", newline="\n") as stream:
@@ -116,7 +156,7 @@ class SubprocessRunner:
     def __init__(self, config):
         self.config = config
 
-    def command(self, step, model, output_file):
+    def command(self, step, model, output_file, extra_args=()):
         cfg = self.config
         executable = shutil.which(cfg["cmd"][0])
         if not executable or not os.path.isabs(executable):
@@ -131,6 +171,7 @@ class SubprocessRunner:
                 argv.extend(cfg["step_args"][step.lower()])
             else:
                 argv.append(item.replace("{final_file}", str(output_file)))
+        argv.extend(extra_args)
         if executable.lower().endswith((".cmd", ".bat")):
             if any(re.search(r'[%!&|<>^"\r\n]', arg) for arg in argv):
                 raise ValueError("批处理命令包含不安全的参数，请使用原生可执行文件")
@@ -147,11 +188,20 @@ class SubprocessRunner:
         stdout = output_file.with_suffix(".stdout.log") if separate else output_file
         diagnostics = output_file.with_suffix(".stderr.log")
         # Windows 下向未读管道写长提示会阻塞超时计时。用临时文件作为标准输入。
-        with tempfile.TemporaryFile() as source, stdout.open("xb") as out, diagnostics.open("xb") as err:
+        with contextlib.ExitStack() as stack:
+            extra = []
+            if protocol == "agy" and step == "REVIEW":
+                settings_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wb-agy-review-")))
+                settings_path = settings_dir / "settings.json"
+                settings_path.write_text(json.dumps(AGY_REVIEW_SETTINGS, ensure_ascii=False), encoding="utf-8")
+                extra = ["--settings", str(settings_path)]
+            source = stack.enter_context(tempfile.TemporaryFile())
+            out = stack.enter_context(stdout.open("xb"))
+            err = stack.enter_context(diagnostics.open("xb"))
             source.write(prompt.encode("utf-8"))
             source.seek(0)
             try:
-                argv = self.command(step, model, output_file)
+                argv = self.command(step, model, output_file, extra)
                 proc = subprocess.Popen(argv, cwd=workdir, env=child_env(), stdin=source,
                                         stdout=out, stderr=err, start_new_session=os.name != "nt")
             except (OSError, ValueError) as exc:
@@ -168,7 +218,7 @@ class SubprocessRunner:
         actual = codex_model(diagnostics) if protocol == "codex" else None
         if not error and protocol == "agy":
             try:
-                actual = agy_result(stdout, output_file)
+                actual = agy_result(stdout, output_file, step)
             except ValueError as exc:
                 error = str(exc)
         return RunResult("FAILED" if error else "OK", proc.returncode, output_file,

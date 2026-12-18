@@ -31,8 +31,10 @@ def timeline(output, protocol, paths):
                     continue
                 info = step.get("tool_info") or {}
                 tool = step.get("tool_name")
-                if tool in ("write_to_file", "replace_file_content", "multi_replace_file_content"):
-                    target = str((info.get("parameters") or {}).get("TargetFile", "")).replace("\\", "/")
+                if tool in ("write_to_file", "replace_file_content", "multi_replace_file_content",
+                            "write_file", "edit_file"):
+                    params = info.get("parameters") or {}
+                    target = str(params.get("TargetFile") or params.get("Path") or "").replace("\\", "/")
                     for path in paths:
                         if not info.get("error") and (target == path or target.endswith("/" + path)):
                             records.append(f"L{number} 写入 {path}")

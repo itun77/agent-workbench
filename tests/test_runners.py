@@ -205,3 +205,109 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"edit
         self.assertEqual(result.actual_model, "gemini-4-neon-medium")
         self.assertEqual(self.output.read_text(encoding="utf8"), "edited")
         self.assertTrue(self.output.with_suffix(".stdout.log").exists())
+
+    def test_agy_timeline_supports_edit_file_and_path_param(self):
+        from src.context import timeline
+        logs = self.base / "02_impl.log"
+        steps = [
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 0, "state": "DONE", "tool_name": "write_file",
+                "tool_info": {"parameters": {"Path": "D:/project/tests/test_a.py"}}}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "DONE", "tool_name": "run_command",
+                "tool_info": {"output": "FAILED (failures=1)\n"}}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "DONE", "tool_name": "edit_file",
+                "tool_info": {"parameters": {"Path": "D:\\project\\app.py"}}}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 3, "state": "DONE", "tool_name": "run_command",
+                "tool_info": {"output": "OK\n"}}}),
+        ]
+        logs.with_suffix(".stdout.log").write_text("\n".join(steps), encoding="utf8")
+        record = timeline(logs, "agy", ["tests/test_a.py", "app.py"])
+        self.assertLess(record.index("tests/test_a.py"), record.index("FAILED (failures=1)"))
+        self.assertLess(record.index("FAILED (failures=1)"), record.index("app.py"))
+        self.assertLess(record.index("app.py"), record.index("OK"))
+
+    def test_agy_review_injects_settings_and_audits_stream(self):
+        program = self.base / "agy_review_client.py"
+        captured = self.base / "captured_settings.json"
+        events_file = self.base / "events.jsonl"
+        program.write_text(f"""
+import json, sys
+from pathlib import Path
+argv = sys.argv[1:]
+assert "--sandbox" in argv, argv
+idx = argv.index("--settings")
+settings_path = Path(argv[idx + 1])
+Path({str(captured)!r}).write_text(
+    json.dumps({{"path": str(settings_path), "settings": json.loads(settings_path.read_text(encoding="utf-8"))}}),
+    encoding="utf-8",
+)
+print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
+""", encoding="utf8")
+        cfg = load_config()["runners"]["agy_cli"]
+        cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
+        runner = SubprocessRunner(cfg)
+
+        def run_events(name, events, step="REVIEW"):
+            events_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf8")
+            out = self.base / f"{name}.md"
+            return runner.run("review prompt", self.workspace, out, "gemini-4-neon-medium", 10, step), out
+
+        init = {"event": "init", "init": {"model": "gemini-4-neon-medium"}}
+        ok_result = {"event": "result", "result": {"status": "SUCCESS",
+                                                   "response": "VERDICT: PASS\nSUMMARY: clean"}}
+
+        # 正常只读工具 + 被 deny 拦截的 run_command(ERROR) 应通过，且临时 settings 会自动清理
+        res, out = run_events("clean", [
+            init,
+            {"event": "step_update", "step_update": {"state": "DONE", "tool_name": "read_file"}},
+            {"event": "step_update", "step_update": {"state": "ACTIVE", "tool_name": "run_command"}},
+            {"event": "step_update", "step_update": {"state": "ERROR", "tool_name": "run_command"}},
+            ok_result,
+        ])
+        self.assertEqual(res.status, "OK", res.error)
+        self.assertEqual(verdict(out.read_text(encoding="utf8"))[0], "PASS")
+        meta = json.loads(captured.read_text(encoding="utf8"))
+        self.assertFalse(Path(meta["path"]).exists())
+        self.assertEqual(meta["settings"]["agentMode"], "")
+        self.assertEqual(meta["settings"]["toolPermission"], "request-review")
+        self.assertFalse(meta["settings"]["allowNonWorkspaceAccess"])
+        for rule in ("write_file(*)", "command(*)", "mcp(*)"):
+            self.assertIn(rule, meta["settings"]["permissions"]["deny"])
+
+        # 尝试写入工具（即使 ERROR 被拒）、非只读工具 DONE、子代理、denied_actions 均判失败
+        bad_cases = [
+            ("write_attempt", [init, {"event": "step_update", "step_update": {
+                "state": "ERROR", "tool_name": "edit_file"}}, ok_result], "写入工具"),
+            ("cmd_done", [init, {"event": "step_update", "step_update": {
+                "state": "DONE", "tool_name": "run_command"}}, ok_result], "非只读工具"),
+            ("subagent", [init, {"event": "step_update", "step_update": {
+                "state": "DONE", "tool_name": "read_file", "subagent_info": {"id": "s1"}}}, ok_result], "子代理"),
+            ("denied_actions", [init, {"event": "result", "result": {
+                "status": "SUCCESS", "response": "VERDICT: PASS\nSUMMARY: ok",
+                "denied_actions": [{"action": "command"}]}}], "被拒绝的动作"),
+        ]
+        for label, evs, expected in bad_cases:
+            with self.subTest(label=label):
+                res, out = run_events(label, evs)
+                self.assertEqual(res.status, "FAILED")
+                self.assertIn(expected, res.error)
+                self.assertFalse(out.exists())
+
+        # IMPLEMENT 侧若出现 denied_actions 也应报错，不静默放行半成品
+        cfg_impl = load_config()["runners"]["agy_cli"]
+        impl_prog = self.base / "agy_impl_denied.py"
+        impl_prog.write_text(
+            'import json\n'
+            'print(json.dumps({"event": "init", "init": {"model": "gemini-4-neon-medium"}}))\n'
+            'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "partial", '
+            '"denied_actions": [{"action": "write_file"}]}}))\n',
+            encoding="utf8",
+        )
+        cfg_impl["cmd"] = [sys.executable, str(impl_prog), "{model_args}", "{step_args}"]
+        impl_res = SubprocessRunner(cfg_impl).run("impl", self.workspace, self.base / "impl_denied.log",
+                                                  "gemini-4-neon-medium", 10, "IMPLEMENT")
+        self.assertEqual(impl_res.status, "FAILED")
+        self.assertIn("被拒绝的动作", impl_res.error)

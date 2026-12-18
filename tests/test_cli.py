@@ -56,6 +56,8 @@ class CLI(unittest.TestCase):
         self.assertEqual(route(config, old, "review", model="")["model"], "")
         config["runners"]["codex_cli"]["default_model"] = "new"
         self.assertEqual(route(config, old, "review", runner="codex_cli")["model"], "new")
+        self.assertEqual(route(config, old, "review", runner="agy_cli"),
+                         {"runner": "agy_cli", "model": config["runners"]["agy_cli"]["default_model"]})
         with self.assertRaises(ValueError):
             route(config, old, "review", runner="claude_cli")
         with self.assertRaises(ValueError):

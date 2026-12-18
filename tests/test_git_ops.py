@@ -239,3 +239,21 @@ class SnapshotTests(GitFixture):
             self.snap.rollback(origin, self.baseline)
         self.assertEqual((self.root / "a.txt").read_text(), "keep my edit")
         self.assertEqual((external / "note.md").read_bytes(), b"external")
+
+    def test_review_copy_and_fingerprint(self):
+        from src.git_ops import tree_fingerprint
+        self.put("skip.local", "ignored")
+        tree = self.snapshots()
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = self.snap.review_copy(tree, Path(tmp))
+            self.assertFalse((copy / ".git").exists())
+            self.assertFalse((copy / "skip.local").exists())
+            self.assertEqual((copy / "a.txt").read_text(), "base\n")
+            before = tree_fingerprint(copy)
+            (copy / "extra.txt").write_text("x", encoding="utf-8")
+            self.assertNotEqual(tree_fingerprint(copy), before)
+        self.put(".env", "SECRET=1")
+        bad_tree = self.snap.snapshot()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "敏感文件"):
+                self.snap.review_copy(bad_tree, Path(tmp))

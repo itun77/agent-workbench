@@ -39,7 +39,7 @@ quota_patterns = ["quota exceeded", "rate limit", "resource_exhausted", "429"]
 
 [runners.agy_cli.step_args]
 implement = ["--mode", "auto", "--sandbox"]
-review = []
+review = ["--sandbox"]
 
 [profiles.neon]
 implement = {runner = "agy_cli", model = "gemini-4-neon-medium"}

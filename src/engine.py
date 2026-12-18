@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from . import context, report
 from .config import (ENGINE_ROOT, checked_path, load_config, load_project, parse_tasks,
                      read_design, validate_tasks)
-from .git_ops import Repository, Snapshots, child_env
+from .git_ops import Repository, Snapshots, child_env, tree_fingerprint
 from .lock import RepoLock, allocate_run, file_lock
 from .models import Baseline, Blocked, Reason as R
 from .runners import route, stop_tree, verdict
@@ -474,16 +474,38 @@ class Engine:
         event = self._event(self.step, runner=name, requested_model=model, prompt_sha=digest,
                             prompt=prompt_file, output=output, tree=tree, protocol=backend.get("protocol"))
         runner = self.factory(name, backend)
+        copy_dir = None
+        workdir = self.repo.root
+        copy_before = None
+        if review and backend.get("protocol") == "agy":
+            copy_dir = TemporaryDirectory(prefix="wb-review-")
+            try:
+                workdir = self.snap.review_copy(tree, Path(copy_dir.name))
+            except ValueError as exc:
+                copy_dir.cleanup()
+                raise Blocked(R.REVIEW_BLOCKED, f"审查副本导出失败：{exc}") from exc
+            copy_before = tree_fingerprint(workdir)
         self._begin(event)
         try:
-            result = runner.run(prompt, self.repo.root, self.folder / output, model,
-                                cfg["timeout_sec"], self.step)
-        except (OSError, subprocess.SubprocessError) as exc:
-            event.update(result="FAILED", failure_class=R.INTERRUPTED)
-            return self._pause(R.INTERRUPTED, f"无法确认外部执行状态 {exc}")
+            try:
+                result = runner.run(prompt, workdir, self.folder / output, model,
+                                    cfg["timeout_sec"], self.step)
+            except (OSError, subprocess.SubprocessError) as exc:
+                event.update(result="FAILED", failure_class=R.INTERRUPTED)
+                return self._pause(R.INTERRUPTED, f"无法确认外部执行状态 {exc}")
+            copy_mutated = copy_before is not None and tree_fingerprint(workdir) != copy_before
+        finally:
+            if copy_dir is not None:
+                copy_dir.cleanup()
         event.update(result=result.status, duration_sec=result.duration_sec, exit_code=result.exit_code,
                      actual_model=result.actual_model)
         s["in_flight"] = None
+        if copy_mutated:
+            event.update(result="FAILED", failure_class=R.REVIEW_MUTATED)
+            self._check_review(self._tree())
+            t.pop("review_seq", None)
+            s["post"] = None
+            raise Blocked(R.REVIEW_MUTATED, "审查副本在审查期间被修改，裁决作废")
         pending = dict(output=output, step=self.step, seq=event["seq"], task=self.key)
         if result.status == "WAITING_MANUAL":
             if result.packet:
