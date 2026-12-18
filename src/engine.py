@@ -15,7 +15,7 @@ from .config import (ENGINE_ROOT, checked_path, load_config, load_project, parse
 from .git_ops import Repository, Snapshots, child_env, tree_fingerprint
 from .lock import RepoLock, allocate_run, file_lock
 from .models import Baseline, Blocked, Reason as R
-from .runners import route, stop_tree, verdict
+from .runners import prompt_limit, route, stop_tree, verdict
 
 
 TERMINAL = {"DONE", "ABORTED"}
@@ -87,9 +87,14 @@ def run_test(argv, workspace, timeout, log):
 
 
 class Engine:
-    def __init__(self, root=ENGINE_ROOT, factory=None):
+    def __init__(self, root=ENGINE_ROOT, factory=None, on_progress=None):
         self.root = root.resolve()
         self.factory = factory
+        self.on_progress = on_progress
+
+    def _emit(self, kind, **data):
+        if self.on_progress is not None:
+            self.on_progress({"kind": kind, **data})
 
     def save(self):
         report.save_state(self.folder, self.s)
@@ -253,15 +258,26 @@ class Engine:
                     raise ValueError("未传入 Runner 工厂，请通过 wb CLI 执行")
                 if not self._resume(from_step, reason, runner, model, allow_scope_override):
                     return s
+                announced = None
                 while s["status"] == "RUNNING":
                     if self.step == "FINAL":
+                        if announced != ("FINAL", None):
+                            announced = ("FINAL", None)
+                            self._emit("final_start")
                         self._tests(final=True)
-                    elif s["post"]:
-                        self._post_runner()
-                    elif self.step == "TEST":
-                        self._tests(final=False)
                     else:
-                        self._dispatch()
+                        current = (self.key, self.s["current_task_index"])
+                        if announced != current:
+                            announced = current
+                            self._emit("task_start", index=self.s["current_task_index"] + 1,
+                                       total=len(self.s["task_order"]), task=self.key,
+                                       title=self.task["title"])
+                        if s["post"]:
+                            self._post_runner()
+                        elif self.step == "TEST":
+                            self._tests(final=False)
+                        else:
+                            self._dispatch()
                 return s
             except Blocked as exc:
                 self._event("GATE", exc.reason, result="PAUSED")
@@ -279,6 +295,7 @@ class Engine:
     def _pause(self, reason, detail):
         self.s.update(status="PAUSED", pause_reason=reason, pause_detail=detail)
         self.save()
+        self._emit("paused", reason=str(reason))
         return self.s
 
     def _run(self, step):
@@ -447,11 +464,13 @@ class Engine:
         if review and tree != t["tested_tree"]:
             return self._run("TEST")
         body, stats = self.snap.patch(t["tree_pre"], tree, self.cfg["generated_files"])
+        degraded = False
         if len(body) > self.cfg["diff_max_bytes"]:
             if review:
                 raise Blocked(R.DIFF_LARGE, f"审查正文 {len(body)} 字节")
             body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
             stats = b""
+            degraded = True
         if self.factory is None:
             return self._pause(R.RUNNER_FAILED, "未传入 Runner 工厂")
         role = self.step.lower()
@@ -464,6 +483,19 @@ class Engine:
             rules = read_design(self.repo.root, "AGENTS.md").decode("utf-8")
         prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
                                        self.specs[self.key], self._commands(), body, stats, rules)
+        limit = prompt_limit(backend)
+        size = len(prompt.encode("utf-8"))
+        if limit is not None and size > limit:
+            if not review and not degraded:
+                body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
+                stats = b""
+                prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
+                                               self.specs[self.key], self._commands(), body, stats, rules)
+                size = len(prompt.encode("utf-8"))
+            if size > limit:
+                label = "审查提示词" if review else "实施提示词"
+                raise Blocked(R.DIFF_LARGE,
+                              f"{label} {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
         prefix = self._reserve(self.step) + ("_review" if review else "_impl")
         if review:
             (self.folder / (prefix + ".patch")).write_bytes(body + stats)
@@ -487,6 +519,7 @@ class Engine:
                 raise Blocked(R.REVIEW_BLOCKED, f"审查副本导出失败：{exc}") from exc
             copy_before = tree_fingerprint(workdir)
         self._begin(event)
+        self._emit("step_start", step=self.step, round=t["round"], runner=name, model=model)
         try:
             try:
                 result = runner.run(prompt, workdir, self.folder / output, model,
@@ -516,6 +549,8 @@ class Engine:
             if result.packet:
                 pending["packet"] = str(result.packet)
             s.update(status="WAITING_MANUAL", manual_pending=pending)
+            self._emit("step_end", step=self.step, round=t["round"], runner=name, model=model,
+                       status="WAITING_MANUAL", duration_sec=result.duration_sec)
         else:
             s["post"] = dict(**pending, error=result.error, switch=False)
         self.save()
@@ -549,15 +584,24 @@ class Engine:
             event["failure_class"] = why
             t["interruption"] = text[-500:]
             s["post"] = None
+            self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                       model=event["requested_model"], status=f"FAIL ({why})",
+                       duration_sec=event["duration_sec"])
             return self._pause(why, text[-500:])
         if self.step == "IMPLEMENT":
             if tree == t["last_checked_tree"]:
                 s["post"] = None
                 event["failure_class"] = R.NO_CHANGES
+                self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                           model=event["requested_model"], status="NO_CHANGES",
+                           duration_sec=event["duration_sec"])
                 return self._pause(R.NO_CHANGES, context.tail(path) if path.exists() else "未检测到人工修改")
             self._scope(tree)
             t.pop("interruption", None)
             s["post"] = None
+            self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                       model=event["requested_model"], status="OK",
+                       duration_sec=event["duration_sec"])
             return self._run("TEST")
         decision, summary = verdict(path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "")
         event.update(verdict=decision, summary=summary)
@@ -569,11 +613,20 @@ class Engine:
             current = self._tree()
             self._check_review(current)
             self._scope(current)
+            self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                       model=event["requested_model"], status="PASS",
+                       duration_sec=event["duration_sec"])
             return self._done(current, summary)
         if decision == "REJECT":
+            self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                       model=event["requested_model"], status="REJECT",
+                       duration_sec=event["duration_sec"])
             return self._retry(event, R.REVIEW_REJECTED)
         why = R.REVIEW_BLOCKED if decision == "BLOCKED" else R.PARSE_FAILED
         event["failure_class"] = why
+        self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                   model=event["requested_model"], status=decision or "PARSE_FAILED",
+                   duration_sec=event["duration_sec"])
         if (decision == "BLOCKED" and self.config["runners"][event["runner"]]["type"] == "subprocess"
                 and t.get("retry_evidence_tree") != tree
                 and path.read_text(encoding="utf-8", errors="replace").rstrip().splitlines()[-3:-2]
@@ -597,6 +650,7 @@ class Engine:
         with TemporaryDirectory(prefix="wb-control-") as tmp:
             workspace, control_tree = self.snap.regression_copy(t["tree_pre"], tree, paths, Path(tmp))
             self._begin(event)
+            self._emit("step_start", step="CONTROL", round=t["round"], suite="regression")
             try:
                 code, duration = run_test(test["argv"], workspace, self.cfg["test_timeout_sec"],
                                           self.folder / log)
@@ -618,6 +672,8 @@ class Engine:
                                          and not re.search(r"^ERROR: |^FAILED \(", output, re.M))):
             raise ValueError(f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}")
         event["result"] = "OK"
+        self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
+                   status="OK", duration_sec=duration)
         return True
 
     def _tests(self, final):
@@ -644,6 +700,7 @@ class Engine:
                     return self._unstable(event, current)
             log = f"{prefix}_test_{suite}.log"
             self._begin(event)
+            self._emit("step_start", step=self.step, round=None if final else target["round"], suite=suite)
             try:
                 code, duration = run_test(argv, self.repo.root, self.cfg["test_timeout_sec"],
                                           self.folder / log)
@@ -659,16 +716,27 @@ class Engine:
             test["after"] = after
             if final:
                 if code != 0 or before != after:
+                    status = f"FAIL exit={code}" if code != 0 else "MUTATED"
+                    self._emit("step_end", step="FINAL", round=None, suite=suite,
+                               status=status, duration_sec=duration)
                     event["failure_class"] = R.FINAL_FAILED
                     return self._final_failed(after, f"{suite} 退出 {code}，日志 {log}")
+                self._emit("step_end", step="FINAL", round=None, suite=suite,
+                           status="OK", duration_sec=duration)
             else:
                 target["last_checked_tree"] = after
                 self._scope(after)
                 if before != after:
+                    self._emit("step_end", step="TEST", round=target["round"], suite=suite,
+                               status="MUTATED", duration_sec=duration)
                     return self._unstable(event, after)
                 if code != 0:
+                    self._emit("step_end", step="TEST", round=target["round"], suite=suite,
+                               status=f"FAIL exit={code}", duration_sec=duration)
                     target.update(retesting=False, failed_log=log)
                     return self._retry(event, R.TEST_FAILED)
+                self._emit("step_end", step="TEST", round=target["round"], suite=suite,
+                           status="OK", duration_sec=duration)
             self.save()
         if final:
             current = self._tree()

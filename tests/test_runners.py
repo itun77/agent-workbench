@@ -328,3 +328,25 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
                                                   "gemini-4-neon-medium", 10, "IMPLEMENT")
         self.assertEqual(impl_res.status, "FAILED")
         self.assertIn("被拒绝的动作", impl_res.error)
+
+    def test_prompt_limit_blocks_oversized_prompt_before_spawn(self):
+        from src.runners import AGY_PROMPT_MAX_BYTES, prompt_limit
+
+        self.assertEqual(prompt_limit({"protocol": "agy"}), AGY_PROMPT_MAX_BYTES)
+        self.assertEqual(prompt_limit({"protocol": "agy", "prompt_max_bytes": 100}), 100)
+        self.assertIsNone(prompt_limit({"protocol": "codex"}))
+        self.assertIsNone(prompt_limit({"type": "manual"}))
+
+        marker = self.base / "should_not_run"
+        program = self.base / "probe.py"
+        program.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding="utf8")
+        cfg = load_config()["runners"]["agy_cli"]
+        cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
+        cfg["prompt_max_bytes"] = 16
+        out = self.base / "too_big.md"
+        res = SubprocessRunner(cfg).run("超出上限的提示词内容", self.workspace, out,
+                                        "gemini-4-neon-medium", 10, "REVIEW")
+        self.assertEqual(res.status, "FAILED")
+        self.assertIn("超过上限 16 字节", res.error)
+        self.assertFalse(marker.exists())
+        self.assertFalse(out.exists())

@@ -609,3 +609,128 @@ full = {argv(final)}
         self.assertEqual(s["status"], "DONE")
         self.assertEqual(len(seen), 3)
         self.assertFalse(seen[2]["workdir"].exists())
+
+    def test_cli_run_outputs_compact_progress(self):
+        import contextlib
+        import io
+        from src.cli import main
+
+        self.init(self.task)
+        self.fake.actions = [self.change("v1"), REJECT, self.change("v2"), PASS]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["run", self.rid], root=self.engine, factory=self.fake.factory)
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("[1/1] T9 修改 a", out)
+        self.assertRegex(out, r"r1 IMPLEMENT gui_manual \.\.\. OK \(\d+\.\ds\)")
+        self.assertRegex(out, r"r1 TEST unit \.\.\. OK \(\d+\.\ds\)")
+        self.assertRegex(out, r"r1 REVIEW gui_manual \.\.\. REJECT \(\d+\.\ds\)")
+        self.assertRegex(out, r"r2 IMPLEMENT gui_manual \.\.\. OK \(\d+\.\ds\)")
+        self.assertRegex(out, r"r2 REVIEW gui_manual \.\.\. PASS \(\d+\.\ds\)")
+        self.assertIn("FINAL\n", out)
+        self.assertRegex(out, r"TEST full \.\.\. OK \(\d+\.\ds\)")
+        # 确认不附带 REVIEW SUMMARY 文本
+        self.assertNotIn("需要改动", out)
+        self.assertNotIn("已独立核对", out)
+
+    def test_cli_run_closes_progress_line_on_pause(self):
+        import contextlib
+        import io
+        from src.cli import main
+
+        self.init(self.task)
+        self.fake.actions = [self.change("bad", name="b.txt")]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["run", self.rid], root=self.engine, factory=self.fake.factory)
+        self.assertEqual(code, 2)
+        self.assertRegex(buf.getvalue(), r"r1 IMPLEMENT gui_manual \.\.\. PAUSED \(scope_violation\)\n")
+
+    def test_prompt_puts_evidence_before_patch(self):
+        # 构造两轮流程并同时改动生成文件 auto.lock（产生非空 stats），验证 IMPLEMENT 与 REVIEW 的段序
+        self.init(self.task)
+
+        def edit(val):
+            def run():
+                self.put("a.txt", val)
+                self.put("auto.lock", val)
+                return "done"
+            return run
+
+        self.fake.actions = [edit("v1\n"), REJECT, edit("v2\n"), PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        # calls: [0]=r1 IMPL, [1]=r1 REVIEW, [2]=r2 IMPL, [3]=r2 REVIEW
+        r2_impl = self.calls[2][3]
+        self.assertLess(r2_impl.index("变更统计"), r2_impl.index("当前差异"))
+        self.assertLess(r2_impl.index("上次独立审查"), r2_impl.index("当前差异"))
+
+        r2_review = self.calls[3][3]
+        patch_pos = r2_review.index("当前差异")
+        for heading in ("变更统计", "已验证快照", "测试 [", "上次独立审查"):
+            self.assertLess(r2_review.index(heading), patch_pos, heading)
+        # 完整 diff 正文出现在“当前差异”之后
+        self.assertGreater(r2_review.index("diff --git a/a.txt b/a.txt"), patch_pos)
+
+    def test_prompt_max_bytes_blocks_review_and_degrades_implement(self):
+        # 1) REVIEW：diff 本身未超过 project.diff_max_bytes，但最终 prompt 超过 runner prompt_max_bytes 时应拦截
+        (self.engine / "config.local.toml").write_text(
+            '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n'
+            '[runners.agy_cli]\nprompt_max_bytes = 2500\n',
+            encoding="utf-8",
+        )
+        self.configure(limit=200000)
+        self.init(self.task)
+        big_text = ("line-" + "x" * 60 + "\n") * 50  # 约 3.3 KB，远小于 diff_max_bytes 但超过 2500 B
+        self.fake.actions = [self.change(big_text), PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "PAUSED")
+        self.assertEqual(s["pause_reason"], "diff_too_large")
+        self.assertIn("审查提示词", s["pause_detail"])
+        self.assertIn("agy_cli", s["pause_detail"])
+        # REVIEW runner 未被调用，避免静默截断
+        self.assertEqual([c[0] for c in self.calls], ["IMPLEMENT"])
+
+        # 放宽 prompt_max_bytes 后可正常续跑并完成
+        (self.engine / "config.local.toml").write_text(
+            '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n'
+            '[runners.agy_cli]\nprompt_max_bytes = 180000\n',
+            encoding="utf-8",
+        )
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        self.assertEqual([c[0] for c in self.calls], ["IMPLEMENT", "REVIEW"])
+
+    def test_prompt_max_bytes_degrades_implement_then_blocks_if_still_over(self):
+        # IMPLEMENT 超限时先降级为 diff --stat 重建并放行；若降级后仍超限则阻断
+        (self.engine / "config.local.toml").write_text(
+            '[roles.implement]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n'
+            '[runners.agy_cli]\nprompt_max_bytes = 2500\n',
+            encoding="utf-8",
+        )
+        self.configure(limit=200000)
+        self.init(self.task)
+        big_text = ("line-" + "y" * 60 + "\n") * 50
+        self.fake.actions = [self.change(big_text), REJECT, self.change(big_text + "ok\n"), PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        # r2 IMPLEMENT 应已降级为 --stat（不含完整 diff 头），且未超 2500 B
+        r2_impl = self.calls[2][3]
+        self.assertNotIn("diff --git a/a.txt b/a.txt", r2_impl)
+        self.assertLessEqual(len(r2_impl.encode("utf-8")), 2500)
+
+        # 极小上限导致降级后仍超限，应明确阻断且不调用 runner
+        (self.engine / "config.local.toml").write_text(
+            '[roles.implement]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n'
+            '[runners.agy_cli]\nprompt_max_bytes = 50\n',
+            encoding="utf-8",
+        )
+        self.calls.clear()
+        s2 = Engine(self.engine, self.fake.factory).init(self.draft, allow_dirty=True)
+        self.rid = s2["run_id"]
+        res = self.execute()
+        self.assertEqual(res["status"], "PAUSED")
+        self.assertEqual(res["pause_reason"], "diff_too_large")
+        self.assertIn("实施提示词", res["pause_detail"])
+        self.assertEqual(self.calls, [])

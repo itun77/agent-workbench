@@ -2,6 +2,7 @@ import argparse
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from .config import ENGINE_ROOT, load_config, validate_tasks
@@ -47,6 +48,67 @@ def commands(s):
         result.extend([f"wb rollback {rid}", f"wb rollback {rid} --to-start",
                        f"wb abort {rid} --rollback"])
     return result + [f"wb abort {rid}"]
+
+
+class Progress:
+    """将 Engine 进度事件格式化为精简单行输出。"""
+
+    def __init__(self, stream=None, clock=None):
+        self.stream = stream
+        self.clock = clock or (lambda: datetime.now().strftime("%H:%M:%S"))
+        self.open = False
+
+    def _write(self, text):
+        out = sys.stdout if self.stream is None else self.stream
+        out.write(text)
+        out.flush()
+
+    def _fmt_sec(self, sec):
+        return f"{sec:.1f}s" if sec < 10 else f"{round(sec)}s"
+
+    def _step_label(self, e):
+        step = e["step"]
+        prefix = f"r{e['round']} " if e.get("round") is not None else ""
+        if step in ("TEST", "CONTROL", "FINAL"):
+            name = "TEST" if step == "FINAL" else step
+            return f"{prefix}{name} {e['suite']}"
+        target = e.get("runner") or ""
+        if e.get("model"):
+            target = f"{target}/{e['model']}" if target else e["model"]
+        return f"{prefix}{step} {target}".rstrip()
+
+    def close(self):
+        if self.open:
+            self._write("\n")
+            self.open = False
+
+    def __call__(self, e):
+        kind = e["kind"]
+        ts = self.clock()
+        if kind == "task_start":
+            self.close()
+            self._write(f"{ts} [{e['index']}/{e['total']}] {e['task']} {e['title']}\n")
+        elif kind == "final_start":
+            self.close()
+            self._write(f"{ts} FINAL\n")
+        elif kind == "step_start":
+            self.close()
+            self._write(f"{ts}   {self._step_label(e)} ... ")
+            self.open = True
+        elif kind == "step_end":
+            status = e["status"]
+            sec = e.get("duration_sec")
+            tail = status if (status == "WAITING_MANUAL" and not sec) else (
+                f"{status} ({self._fmt_sec(sec)})" if sec is not None else status)
+            if self.open:
+                self._write(f"{tail}\n")
+                self.open = False
+            else:
+                self._write(f"{ts}   {self._step_label(e)} ... {tail}\n")
+        elif kind == "paused":
+            if self.open:
+                self._write(f"PAUSED ({e['reason']})\n")
+                self.open = False
 
 
 def show(s):
@@ -106,7 +168,8 @@ def main(argv=None, *, root=ENGINE_ROOT, factory=None):
     except SystemExit as exc:
         return 1 if exc.code else 0
     action = args.pop("action")
-    engine = Engine(root, factory or make_runner)
+    progress = Progress() if action == "run" else None
+    engine = Engine(root, factory or make_runner, on_progress=progress)
     try:
         if action == "schema":
             sys.stdout.write((root / "schema/tasks.v1.schema.json").read_text(encoding="utf-8"))
@@ -130,11 +193,18 @@ def main(argv=None, *, root=ENGINE_ROOT, factory=None):
             print(json.dumps(statistics(root, args["project"]), ensure_ascii=False, indent=2))
         else:
             s = engine.execute(args.pop("rid"), action, **args)
+            if progress is not None:
+                progress.close()
             show(s)
             return {"PAUSED": 2, "WAITING_MANUAL": 3}.get(s["status"], 0)
     except (ValueError, OSError, Busy, subprocess.SubprocessError) as exc:
+        if progress is not None:
+            progress.close()
         print(f"wb 错误 {exc}", file=sys.stderr)
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
             print(exc.stderr.decode("utf-8", "replace"), file=sys.stderr)
         return 1
+    finally:
+        if progress is not None:
+            progress.close()
     return 0

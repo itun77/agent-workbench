@@ -124,6 +124,8 @@ def load_config(root: Path = ENGINE_ROOT):
     for name, runner in runners.items():
         _require(isinstance(runner, dict), f"无效 Runner {name}")
         check_model(runner.get("default_model", ""))
+        if "prompt_max_bytes" in runner:
+            _number(runner["prompt_max_bytes"])
         if runner.get("type") == "manual":
             continue
         _require(runner.get("type") == "subprocess", f"未知 Runner 类型 {name}")

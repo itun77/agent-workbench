@@ -74,8 +74,8 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
             sections.append(f"上次中断，可能存在未完成改动。{task['interruption']}")
         for log in spec.get("final_logs", []):
             sections.extend([f"最终回归记录 {log}", tail(folder / log)])
-    sections.extend(["当前差异", patch.decode("utf-8", errors="replace"),
-                     stats.decode("utf-8", errors="replace")])
+    if stats.strip():
+        sections.extend(["变更统计", stats.decode("utf-8", errors="replace")])
     if role == "review":
         sections.append(f"已验证快照 {task['tested_tree']}")
         impl = next((e for e in reversed(task["history"]) if e["step"] == "IMPLEMENT"), None)
@@ -92,4 +92,5 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
         sections.extend(["上次失败日志", tail(folder / task["failed_log"])])
     if task.get("last_review"):
         sections.extend(["上次独立审查", (folder / task["last_review"]).read_text(encoding="utf-8")])
+    sections.extend(["当前差异", patch.decode("utf-8", errors="replace")])
     return "\n\n".join(sections) + "\n", hashlib.sha256(raw).hexdigest()[:12]

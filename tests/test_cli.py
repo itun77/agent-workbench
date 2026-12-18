@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.cli import commands, main
+from src.cli import Progress, commands, main
 from src.config import ENGINE_ROOT
 from src.engine import TRANSITIONS, run_test
 from src.models import Reason
@@ -70,3 +70,40 @@ class CLI(unittest.TestCase):
                                       path, 0.5, path / "timeout.log")
             self.assertEqual(code, "timeout")
             self.assertLess(duration, 9)
+
+    def test_progress_formatter_single_line_and_pause(self):
+        buf = io.StringIO()
+        p = Progress(stream=buf, clock=lambda: "12:00:00")
+        p({"kind": "task_start", "index": 1, "total": 2, "task": "T1", "title": "修复"})
+        p({"kind": "step_start", "step": "IMPLEMENT", "round": 1, "runner": "codex_cli", "model": "gpt-5.4"})
+        p({"kind": "step_end", "step": "IMPLEMENT", "round": 1, "runner": "codex_cli", "model": "gpt-5.4",
+           "status": "OK", "duration_sec": 12.4})
+        p({"kind": "step_start", "step": "TEST", "round": 1, "suite": "unit"})
+        p({"kind": "step_end", "step": "TEST", "round": 1, "suite": "unit", "status": "OK", "duration_sec": 4.23})
+        p({"kind": "step_start", "step": "REVIEW", "round": 1, "runner": "agy_cli", "model": "gemini-3.1-pro"})
+        p({"kind": "step_end", "step": "REVIEW", "round": 1, "runner": "agy_cli", "model": "gemini-3.1-pro",
+           "status": "PASS", "duration_sec": 35.1})
+        p({"kind": "final_start"})
+        p({"kind": "step_start", "step": "FINAL", "round": None, "suite": "full"})
+        p({"kind": "step_end", "step": "FINAL", "round": None, "suite": "full", "status": "OK", "duration_sec": 0.5})
+        p({"kind": "step_start", "step": "IMPLEMENT", "round": 1, "runner": "gui_manual", "model": ""})
+        p({"kind": "step_end", "step": "IMPLEMENT", "round": 1, "runner": "gui_manual", "model": "",
+           "status": "WAITING_MANUAL", "duration_sec": 0})
+        # 人工交接续跑时没有 step_start，直接收到 step_end
+        p({"kind": "step_end", "step": "REVIEW", "round": 1, "runner": "gui_manual", "model": "",
+           "status": "PASS", "duration_sec": 0})
+        # 未闭合的行遇到 paused 时收尾，已闭合后再收到 paused 不重复打印
+        p({"kind": "step_start", "step": "IMPLEMENT", "round": 1, "runner": "codex_cli", "model": "gpt-5.4"})
+        p({"kind": "paused", "reason": "scope_violation"})
+        p({"kind": "paused", "reason": "scope_violation"})
+        self.assertEqual(buf.getvalue().splitlines(), [
+            "12:00:00 [1/2] T1 修复",
+            "12:00:00   r1 IMPLEMENT codex_cli/gpt-5.4 ... OK (12s)",
+            "12:00:00   r1 TEST unit ... OK (4.2s)",
+            "12:00:00   r1 REVIEW agy_cli/gemini-3.1-pro ... PASS (35s)",
+            "12:00:00 FINAL",
+            "12:00:00   TEST full ... OK (0.5s)",
+            "12:00:00   r1 IMPLEMENT gui_manual ... WAITING_MANUAL",
+            "12:00:00   r1 REVIEW gui_manual ... PASS (0.0s)",
+            "12:00:00   r1 IMPLEMENT codex_cli/gpt-5.4 ... PAUSED (scope_violation)",
+        ])

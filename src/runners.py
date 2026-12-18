@@ -38,6 +38,18 @@ AGY_WRITE_TOOLS = frozenset({
     "multi_replace_file_content", "sed_file", "notebook_edit", "delete_knowledge",
 })
 
+# agy stream-json 单消息在约 191.5 KB 处静默截断，默认预留 UTF-8 与 JSON 封装余量。
+AGY_PROMPT_MAX_BYTES = 180000
+
+
+def prompt_limit(backend):
+    limit = backend.get("prompt_max_bytes")
+    if limit is not None:
+        return limit
+    if backend.get("protocol") == "agy":
+        return AGY_PROMPT_MAX_BYTES
+    return None
+
 
 @dataclass
 class RunResult:
@@ -200,6 +212,11 @@ class SubprocessRunner:
         start = time.monotonic()
         if output_file.exists():
             raise FileExistsError(output_file)
+        limit = prompt_limit(self.config)
+        size = len(prompt.encode("utf-8"))
+        if limit is not None and size > limit:
+            return RunResult("FAILED", None, output_file, time.monotonic() - start,
+                             f"提示词 {size} 字节超过上限 {limit} 字节")
         protocol = self.config.get("protocol")
         if protocol == "agy":
             prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"

@@ -143,3 +143,15 @@ review = {runner = "codex_cli", model = "custom-model"}
         (self.engine / "config.local.toml").mkdir()
         with self.assertRaises(ValueError):
             load_config(self.engine)
+
+    def test_runner_prompt_max_bytes_validation(self):
+        source = (ENGINE_ROOT / "config.toml").read_text(encoding="utf-8")
+        (self.engine / "config.toml").write_text(source, encoding="utf-8")
+        cfg = load_config(self.engine)
+        self.assertEqual(cfg["runners"]["agy_cli"]["prompt_max_bytes"], 180000)
+        self.assertNotIn("prompt_max_bytes", cfg["runners"]["codex_cli"])
+        for bad in ("prompt_max_bytes = 0", 'prompt_max_bytes = "180000"', "prompt_max_bytes = true"):
+            (self.engine / "config.local.toml").write_text(
+                f"[runners.agy_cli]\n{bad}\n", encoding="utf-8")
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                load_config(self.engine)
