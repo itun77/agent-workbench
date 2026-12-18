@@ -106,6 +106,21 @@ def codex_model(path: Path):
     return None
 
 
+def _is_agy_deny_error(update):
+    if update.get("state") != "ERROR":
+        return False
+    info = update.get("tool_info")
+    if not isinstance(info, dict) or info.get("output"):
+        return False
+    err = info.get("error")
+    if not isinstance(err, dict) or err.get("type") != "TOOL_ERROR":
+        return False
+    # message 会原样嵌入命令行，需同时校验 agy 权限检查器固定的前缀与拒绝说明
+    msg = err.get("message")
+    return (isinstance(msg, str) and msg.startswith("permission check failed for ")
+            and "Matches user-configured deny rule" in msg)
+
+
 def agy_result(stdout, output, step="IMPLEMENT"):
     model = result = None
     review = step.upper() == "REVIEW"
@@ -134,8 +149,11 @@ def agy_result(stdout, output, step="IMPLEMENT"):
                         if tool in AGY_WRITE_TOOLS:
                             raise ValueError(f"agy 审查尝试调用写入工具 {tool}")
                         # ERROR/FAILED/CANCELLED 不能证明工具未执行（如命令已运行但退出码非零），
-                        # 只放行进行中的状态和明确的拒绝；进行中若最终完成，后续事件仍会触发失败。
-                        if tool not in AGY_READONLY_TOOLS and state not in ("ACTIVE", "RUNNING", "DENIED"):
+                        # 只放行进行中的状态、明确 DENIED，以及 agy 权限检查器在执行前匹配 deny 规则拦截的 ERROR；
+                        # 进行中若最终完成，后续事件仍会触发失败。
+                        if (tool not in AGY_READONLY_TOOLS
+                                and state not in ("ACTIVE", "RUNNING", "DENIED")
+                                and not _is_agy_deny_error(update)):
                             raise ValueError(f"agy 审查调用了非只读工具 {tool} ({state})")
             elif item.get("event") == "result":
                 if result is not None:

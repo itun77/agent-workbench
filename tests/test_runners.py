@@ -259,12 +259,18 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
         ok_result = {"event": "result", "result": {"status": "SUCCESS",
                                                    "response": "VERDICT: PASS\nSUMMARY: clean"}}
 
-        # 正常只读工具 + 明确被拒绝的 run_command(DENIED) 应通过，且临时 settings 会自动清理
+        # 正常只读工具 + 明确被拒绝的 run_command(DENIED 或匹配 deny 规则的 ERROR) 应通过，且临时 settings 会自动清理
         res, out = run_events("clean", [
             init,
             {"event": "step_update", "step_update": {"state": "DONE", "tool_name": "read_file"}},
             {"event": "step_update", "step_update": {"state": "ACTIVE", "tool_name": "run_command"}},
             {"event": "step_update", "step_update": {"state": "DENIED", "tool_name": "run_command"}},
+            {"event": "step_update", "step_update": {
+                "state": "ERROR", "tool_name": "run_command",
+                "tool_info": {"error": {"type": "TOOL_ERROR",
+                                        "message": "permission check failed for command \"git status\": "
+                                                   "Permission denied for command(git status). Matches user-configured deny rule."}},
+            }},
             ok_result,
         ])
         self.assertEqual(res.status, "OK", res.error)
@@ -286,6 +292,14 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
             *[(f"cmd_{state.lower()}", [init, {"event": "step_update", "step_update": {
                 "state": state, "tool_name": "run_command"}}, ok_result], "非只读工具")
               for state in ("ERROR", "FAILED", "CANCELLED")],
+            ("cmd_deny_with_output", [init, {"event": "step_update", "step_update": {
+                "state": "ERROR", "tool_name": "run_command",
+                "tool_info": {"output": "ran", "error": {"type": "TOOL_ERROR", "message": "permission check failed for command \"x\": Matches user-configured deny rule."}},
+            }}, ok_result], "非只读工具"),
+            ("cmd_deny_text_in_message", [init, {"event": "step_update", "step_update": {
+                "state": "ERROR", "tool_name": "run_command",
+                "tool_info": {"error": {"type": "TOOL_ERROR", "message": "exit 1: Matches user-configured deny rule."}},
+            }}, ok_result], "非只读工具"),
             ("subagent", [init, {"event": "step_update", "step_update": {
                 "state": "DONE", "tool_name": "read_file", "subagent_info": {"id": "s1"}}}, ok_result], "子代理"),
             ("denied_actions", [init, {"event": "result", "result": {
