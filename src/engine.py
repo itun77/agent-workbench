@@ -478,7 +478,8 @@ class Engine:
         workdir = self.repo.root
         copy_before = None
         if review and backend.get("protocol") == "agy":
-            copy_dir = TemporaryDirectory(prefix="wb-review-")
+            # Windows 超时后残留子进程可能占用副本文件，清理失败不应掩盖本次执行结果。
+            copy_dir = TemporaryDirectory(prefix="wb-review-", ignore_cleanup_errors=True)
             try:
                 workdir = self.snap.review_copy(tree, Path(copy_dir.name))
             except ValueError as exc:
@@ -493,7 +494,11 @@ class Engine:
             except (OSError, subprocess.SubprocessError) as exc:
                 event.update(result="FAILED", failure_class=R.INTERRUPTED)
                 return self._pause(R.INTERRUPTED, f"无法确认外部执行状态 {exc}")
-            copy_mutated = copy_before is not None and tree_fingerprint(workdir) != copy_before
+            try:
+                copy_mutated = copy_before is not None and tree_fingerprint(workdir) != copy_before
+            except OSError:
+                # 副本无法完整读取时无法证明未被修改，按被修改处理。
+                copy_mutated = True
         finally:
             if copy_dir is not None:
                 copy_dir.cleanup()
@@ -505,7 +510,7 @@ class Engine:
             self._check_review(self._tree())
             t.pop("review_seq", None)
             s["post"] = None
-            raise Blocked(R.REVIEW_MUTATED, "审查副本在审查期间被修改，裁决作废")
+            raise Blocked(R.REVIEW_MUTATED, "审查副本在审查期间被修改或无法校验，裁决作废")
         pending = dict(output=output, step=self.step, seq=event["seq"], task=self.key)
         if result.status == "WAITING_MANUAL":
             if result.packet:

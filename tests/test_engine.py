@@ -587,8 +587,25 @@ full = {argv(final)}
         self.assertFalse(seen[0]["workdir"].exists())
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "fixed")
 
+        # 审查后副本无法校验时按被修改处理，而不是让异常逃出引擎
+        from src import git_ops
+        calls = [0]
+
+        def flaky_fingerprint(root):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise PermissionError("locked")
+            return git_ops.tree_fingerprint(root)
+
+        with patch("src.engine.tree_fingerprint", flaky_fingerprint):
+            s = Engine(self.engine, runner.factory).execute(self.rid, "run", from_step="review")
+        self.assertEqual(s["status"], "PAUSED")
+        self.assertEqual(s["pause_reason"], "review_mutated_workspace")
+        self.assertIsNone(s["in_flight"])
+        self.assertEqual(len(seen), 2)
+
         # 重审不改副本时可正常完成
         s = Engine(self.engine, runner.factory).execute(self.rid, "run", from_step="review")
         self.assertEqual(s["status"], "DONE")
-        self.assertEqual(len(seen), 2)
-        self.assertFalse(seen[1]["workdir"].exists())
+        self.assertEqual(len(seen), 3)
+        self.assertFalse(seen[2]["workdir"].exists())

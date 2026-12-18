@@ -133,8 +133,9 @@ def agy_result(stdout, output, step="IMPLEMENT"):
                     if tool:
                         if tool in AGY_WRITE_TOOLS:
                             raise ValueError(f"agy 审查尝试调用写入工具 {tool}")
-                        if tool not in AGY_READONLY_TOOLS and state not in (
-                                "ACTIVE", "RUNNING", "ERROR", "FAILED", "DENIED", "CANCELLED"):
+                        # ERROR/FAILED/CANCELLED 不能证明工具未执行（如命令已运行但退出码非零），
+                        # 只放行进行中的状态和明确的拒绝；进行中若最终完成，后续事件仍会触发失败。
+                        if tool not in AGY_READONLY_TOOLS and state not in ("ACTIVE", "RUNNING", "DENIED"):
                             raise ValueError(f"agy 审查调用了非只读工具 {tool} ({state})")
             elif item.get("event") == "result":
                 if result is not None:
@@ -191,7 +192,8 @@ class SubprocessRunner:
         with contextlib.ExitStack() as stack:
             extra = []
             if protocol == "agy" and step == "REVIEW":
-                settings_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wb-agy-review-")))
+                settings_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix="wb-agy-review-", ignore_cleanup_errors=True)))
                 settings_path = settings_dir / "settings.json"
                 settings_path.write_text(json.dumps(AGY_REVIEW_SETTINGS, ensure_ascii=False), encoding="utf-8")
                 extra = ["--settings", str(settings_path)]
