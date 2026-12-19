@@ -660,8 +660,7 @@ class Engine:
                 t.update(retry_evidence_tree=tree, retry_tests=paths,
                          retry_base_tree=base_tree, retry_base_kind=base_kind,
                          retry_base_review_seq=base_review_seq)
-                base_note = (f"上次驳回快照 #{base_review_seq}" if base_kind == "previous_reject"
-                             else "任务起点快照")
+                base_note = self._baseline_label(base_kind, base_review_seq)
                 self._emit("note", text=f"自动补测：审查请求回归对照证据（基准：{base_note}）")
                 return self._run("TEST")
         self._pause(why, summary or "没有有效的终止裁决")
@@ -688,11 +687,21 @@ class Engine:
                 return event["tree"], event.get("seq")
         return None, None
 
+    @staticmethod
+    def _baseline_label(base_kind, base_review_seq=None):
+        if base_kind == "previous_reject":
+            return (f"上次驳回快照 #{base_review_seq}"
+                    if base_review_seq is not None else "上次驳回快照")
+        return "任务起点快照"
+
     def _select_control_baseline(self, tree, paths):
         t = self.task
         start_impl = self._impl_changes(t["tree_pre"], tree, paths)
         if any(flag != "A" for flag in start_impl.values()):
             return t["tree_pre"], "task_start", None
+        return self._rejected_baseline(tree, paths)
+
+    def _rejected_baseline(self, tree, paths):
         prev_tree, prev_seq = self._find_last_rejected()
         if not prev_tree:
             return None, None, None
@@ -758,6 +767,20 @@ class Engine:
             test["control"]["outcome"] = outcome
             self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
                        status=outcome, duration_sec=duration)
+            # 已有文件也可能在本任务才新增接口，起点加载新版测试时可能在断言前报错。
+            if (base_kind == "task_start" and code == 1 and outcome == "INCONCLUSIVE"
+                    and not self.specs[self.key].get("regression_tests")):
+                try:
+                    previous, kind, seq = self._rejected_baseline(tree, paths)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}；且{exc}"
+                    ) from exc
+                if previous and previous != base_tree:
+                    t.update(retry_base_tree=previous, retry_base_kind=kind, retry_base_review_seq=seq)
+                    self.save()
+                    self._emit("note", text=f"任务起点对照无法判定（见 {log}），改用{self._baseline_label(kind, seq)}")
+                    return self._control(event, test, prefix + "_reject", tree, paths, previous, kind, seq)
             raise ValueError(f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}")
         test["control"]["outcome"] = "OK"
         event["result"] = "OK"
@@ -854,8 +877,7 @@ class Engine:
                 target.update(retry_base_tree=base_tree, retry_base_kind=base_kind,
                               retry_base_review_seq=base_review_seq)
                 self.save()
-                base_note = (f"上次驳回快照 #{base_review_seq}" if base_kind == "previous_reject"
-                             else "任务起点快照")
+                base_note = self._baseline_label(base_kind, base_review_seq)
                 self._emit("note", text=f"恢复补测基准：{base_note}")
         if paths:
             try:

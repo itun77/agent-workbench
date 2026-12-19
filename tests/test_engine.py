@@ -912,6 +912,169 @@ full = {argv(final)}
         self.assertEqual(control2["base"], s2["tasks"]["T1"]["tree_pre"])
         self.assertEqual(control2["base_kind"], "task_start")
 
+    def test_inconclusive_start_retries_rejected_impl_on_resume(self):
+        self.prepare_regression(required=False)
+
+        def fix():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "from pathlib import Path\n"
+                     "value = Path('a.txt').read_text().split('=')[1]\n"
+                     "assert value == 'fixed', 'wrong value'\n")
+            return "fix"
+
+        def initial():
+            self.put("tests/test_app.py", "from pathlib import Path\nassert '=' in Path('a.txt').read_text()\n")
+            self.put("a.txt", "value=broken")
+            return "initial"
+
+        self.fake.actions = [initial, REJECT, fix, REQUEST_CONTROL]
+        # 模拟旧版只用任务起点补测，起点缺少新增字段。
+        with patch.object(Engine, "_find_last_rejected", return_value=(None, None)):
+            paused = self.execute(profile="codex")
+        self.assertEqual(paused["status"], "PAUSED")
+        task = paused["tasks"]["T1"]
+        self.assertEqual(task["retry_base_kind"], "task_start")
+        self.assertEqual(task["history"][-1]["tests"][0]["control"]["outcome"], "INCONCLUSIVE")
+        self.fake.actions = [PASS]
+        resumed = self.execute(from_step="test")
+        self.assertEqual(resumed["status"], "DONE")
+        task = resumed["tasks"]["T1"]
+        control = task["evidence"][0]["control"]
+        rejected = next(e for e in task["history"] if e.get("verdict") == "REJECT")
+        self.assertEqual(control["base"], rejected["tree"])
+        self.assertEqual(control["base_review_seq"], rejected["seq"])
+        self.assertEqual(task["retry_base_kind"], "previous_reject")
+        self.assertTrue(control["log"].endswith("_reject_control.log"))
+        start_log = self.folder / control["log"].replace("_reject_control.log", "_control.log")
+        reject_log = self.folder / control["log"]
+        self.assertTrue(start_log.is_file())
+        self.assertTrue(reject_log.is_file())
+        self.assertIn("IndexError", start_log.read_text(encoding="utf-8"))
+        self.assertIn("AssertionError: wrong value", reject_log.read_text(encoding="utf-8"))
+        self.assertIn("AssertionError: wrong value", self.calls[-1][-1])
+
+    def test_inconclusive_start_does_not_fallback_for_explicit_or_non_matching_cases(self):
+        def initial():
+            self.put("tests/test_app.py", "from pathlib import Path\nassert '=' in Path('a.txt').read_text()\n")
+            self.put("a.txt", "value=broken")
+            return "initial"
+
+        def fix_index_error():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "from pathlib import Path\n"
+                     "value = Path('a.txt').read_text().split('=')[1]\n"
+                     "assert value == 'fixed', 'wrong value'\n")
+            return "fix"
+
+        # 1) 显式声明 regression_tests：起点退出码 1 且 INCONCLUSIVE，有驳回后实现变更也不回退
+        self.prepare_regression(required=True)
+        self.fake.actions = [initial, REJECT, fix_index_error]
+        s1 = self.execute(profile="codex")
+        self.assertEqual(s1["status"], "PAUSED")
+        self.assertEqual(s1["pause_reason"], "review_blocked")
+        c1 = s1["tasks"]["T1"]["history"][-1]["tests"][0]["control"]
+        self.assertEqual(c1["base_kind"], "task_start")
+        self.assertEqual(c1["outcome"], "INCONCLUSIVE")
+        self.assertEqual(list((self.folder / "T1").glob("*_reject_control.log")), [])
+        self.execute("abort", rollback=True)
+
+        # 2) 起点退出码为 0（NOT_REPRODUCED）：即使有驳回后实现变更也不回退
+        def fix_pass_on_start():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "assert True\n")
+            return "fix"
+
+        self.prepare_regression(required=False)
+        self.fake.actions = [initial, REJECT, fix_pass_on_start, REQUEST_CONTROL]
+        s2 = self.execute(profile="codex")
+        self.assertEqual(s2["status"], "PAUSED")
+        c2 = s2["tasks"]["T1"]["history"][-1]["tests"][0]["control"]
+        self.assertEqual(c2["base_kind"], "task_start")
+        self.assertEqual(c2["code"], 0)
+        self.assertEqual(c2["outcome"], "NOT_REPRODUCED")
+        self.assertEqual(list((self.folder / "T1").glob("*_reject_control.log")), [])
+        self.execute("abort", rollback=True)
+
+        # 3) 起点退出码为 2（非 1）：不回退
+        def fix_exit_two_on_start():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "import sys\nfrom pathlib import Path\n"
+                     "text = Path('a.txt').read_text()\n"
+                     "if '=' not in text: sys.exit(2)\n"
+                     "assert text == 'value=fixed', 'wrong value'\n")
+            return "fix"
+
+        self.prepare_regression(required=False)
+        self.fake.actions = [initial, REJECT, fix_exit_two_on_start, REQUEST_CONTROL]
+        s3 = self.execute(profile="codex")
+        self.assertEqual(s3["status"], "PAUSED")
+        c3 = s3["tasks"]["T1"]["history"][-1]["tests"][0]["control"]
+        self.assertEqual(c3["base_kind"], "task_start")
+        self.assertEqual(c3["code"], 2)
+        self.assertEqual(c3["outcome"], "INCONCLUSIVE")
+        self.assertEqual(list((self.folder / "T1").glob("*_reject_control.log")), [])
+        self.execute("abort", rollback=True)
+
+        # 4) 上次驳回后仅修改测试和生成文件（无实现变更）：不回退
+        def initial_fixed():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "from pathlib import Path\nassert '=' in Path('a.txt').read_text()\n")
+            return "initial"
+
+        def only_test_and_generated():
+            self.put("auto.lock", "lock-v2\n")
+            self.put("tests/test_app.py", "from pathlib import Path\n"
+                     "value = Path('a.txt').read_text().split('=')[1]\n"
+                     "assert value == 'fixed', 'wrong value'\n")
+            return "test_only"
+
+        self.prepare_regression(required=False)
+        self.fake.actions = [initial_fixed, REJECT, only_test_and_generated, REQUEST_CONTROL]
+        s4 = self.execute(profile="codex")
+        self.assertEqual(s4["status"], "PAUSED")
+        c4 = s4["tasks"]["T1"]["history"][-1]["tests"][0]["control"]
+        self.assertEqual(c4["base_kind"], "task_start")
+        self.assertEqual(c4["outcome"], "INCONCLUSIVE")
+        self.assertEqual(list((self.folder / "T1").glob("*_reject_control.log")), [])
+
+    def test_inconclusive_start_missing_rejected_snapshot_reports_context_and_clears_evidence(self):
+        from src.git_ops import Snapshots
+
+        self.prepare_regression(required=False)
+        start_tree = json.loads(self.state_path.read_bytes())["tree_run_start"]
+
+        def initial():
+            self.put("tests/test_app.py", "from pathlib import Path\nassert '=' in Path('a.txt').read_text()\n")
+            self.put("a.txt", "value=broken")
+            return "initial"
+
+        def fix():
+            self.put("a.txt", "value=fixed")
+            self.put("tests/test_app.py", "from pathlib import Path\n"
+                     "value = Path('a.txt').read_text().split('=')[1]\n"
+                     "assert value == 'fixed', 'wrong value'\n")
+            return "fix"
+
+        self.fake.actions = [initial, REJECT, fix, REQUEST_CONTROL]
+        orig_exists = Snapshots.tree_exists
+        with patch.object(Snapshots, "tree_exists",
+                          side_effect=lambda snap, tree: tree == start_tree and orig_exists(snap, tree),
+                          autospec=True):
+            paused = self.execute(profile="codex")
+        self.assertEqual(paused["status"], "PAUSED")
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        task = paused["tasks"]["T1"]
+        self.assertIsNone(task["tested_tree"])
+        control = task["history"][-1]["tests"][0]["control"]
+        self.assertEqual(control["base_kind"], "task_start")
+        self.assertEqual(control["outcome"], "INCONCLUSIVE")
+        self.assertIn(control["log"], paused["pause_detail"])
+        self.assertIn("上一轮驳回快照已不存在", paused["pause_detail"])
+        with self.assertRaises(ValueError):
+            self.execute("approve", reason="已进入补测，凭证应已失效")
+        self.assertEqual(Engine._baseline_label("previous_reject", None), "上次驳回快照")
+        self.assertEqual(Engine._baseline_label("previous_reject", 3), "上次驳回快照 #3")
+
     def test_legacy_paused_state_recovers_previous_reject_and_persists_baseline(self):
         # 模拟旧版引擎留下的暂停状态（无 last_rejected_tree / retry_base_tree 字段）
         self.prepare_new_module()
