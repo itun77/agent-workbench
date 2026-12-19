@@ -10,6 +10,11 @@ from pathlib import Path
 from .config import checked_path, is_link, matches
 from .models import Baseline, Blocked, Reason
 
+# 仅对常见结构化数据/结果文件在审查超限时自动折叠，源码与文档仍保持全文审查或触发 diff_too_large。
+AUTO_FOLD_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson", ".csv", ".tsv"})
+# 单文件差异不低于 32 KiB 才纳入自动折叠，避免小型配置与记录文件被连带折叠。
+AUTO_FOLD_MIN_BYTES = 32 * 1024
+
 
 def child_env():
     # 调用方可能由另一个仓库的 Git 工具启动，继承的路径会覆盖 -C。
@@ -20,6 +25,20 @@ def child_env():
 
 def _paths(raw: bytes):
     return [os.fsdecode(name) for name in raw.split(b"\0") if name]
+
+
+def _prefix_conflicts(paths):
+    """识别变更路径集合中发生文件与同名目录互换的路径，避免 Git pathspec 前缀匹配串入邻近条目。"""
+    path_set = set(paths)
+    conflicts = set()
+    for path in path_set:
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in path_set:
+                conflicts.add(path)
+                conflicts.add(prefix)
+    return conflicts
 
 
 class Repository:
@@ -209,6 +228,106 @@ class Snapshots:
         body = self._git("diff", "--find-renames", before, after, "--", *core) if core else b""
         stats = self._git("diff", "--stat", before, after, "--", *auto) if auto else b""
         return body, stats
+
+    def _renamed_paths(self, before, after, core):
+        """按与 patch() 一致的 core 集合识别重命名涉及的源路径与目标路径，避免折叠拆分重命名。"""
+        if not core:
+            return set()
+        raw = self._git("diff", "--find-renames", "--name-status", "-z",
+                        _tree(before), _tree(after), "--", *core)
+        tokens = _paths(raw)
+        renamed = set()
+        i = 0
+        while i < len(tokens):
+            status = tokens[i]
+            if status.startswith(("R", "C")):
+                renamed.add(tokens[i + 1])
+                renamed.add(tokens[i + 2])
+                i += 3
+            else:
+                i += 2
+        return renamed
+
+    def _blob_oid(self, tree, path):
+        """校验指定快照中的条目是否为非可执行普通文件 blob（100644）并返回对象 ID；否则返回 None。"""
+        raw = self._git("ls-tree", "-r", "-z", _tree(tree), "--", path)
+        entries = [item for item in raw.split(b"\0") if item]
+        if len(entries) != 1:
+            return None
+        meta, entry_path = entries[0].split(b"\t", 1)
+        if os.fsdecode(entry_path) != path:
+            return None
+        mode, kind, oid = meta.decode("ascii").split(" ", 2)
+        # 仅折叠 100644 普通数据文件，含可执行位或发生 100644<->100755 权限变化时必须保留完整差异。
+        if kind != "blob" or mode != "100644":
+            return None
+        return oid
+
+    def _read_blob(self, oid):
+        content = self._git("cat-file", "blob", oid)
+        return len(content), hashlib.sha256(content).hexdigest()
+
+    def fold_candidates(self, before, after, generated, min_bytes=AUTO_FOLD_MIN_BYTES):
+        """筛出审查超限时允许自动折叠的大型结构化数据文件，按差异体积降序、路径升序稳定排列。"""
+        before, after = _tree(before), _tree(after)
+        changes = self.changes(before, after)
+        conflicts = _prefix_conflicts(changes)
+        core = [p for p in changes if not any(matches(pattern, p) for pattern in generated)]
+        renamed = self._renamed_paths(before, after, core)
+        if len(core) != len(changes):
+            renamed |= self._renamed_paths(before, after, list(changes))
+        candidates = []
+        for path in core:
+            status = changes[path]
+            if status not in ("A", "M") or path in renamed or path in conflicts:
+                continue
+            if Path(path).suffix.casefold() not in AUTO_FOLD_SUFFIXES:
+                continue
+            diff_bytes = len(self._git("diff", before, after, "--", path))
+            if diff_bytes < min_bytes:
+                continue
+            # 仅折叠普通文件的新增和修改，排除链接或类型异常条目；blob 内容延迟到确定折叠时再读取。
+            after_oid = self._blob_oid(after, path)
+            if after_oid is None:
+                continue
+            before_oid = self._blob_oid(before, path) if status == "M" else None
+            if status == "M" and before_oid is None:
+                continue
+            candidates.append((path, status, diff_bytes, before_oid, after_oid))
+        candidates.sort(key=lambda item: (-item[2], item[0]))
+        return candidates
+
+    def patch_with_folded(self, before, after, generated, folded):
+        """将已选中的大体积数据文件移出正文 diff，保留其余文件完整差异并生成折叠摘要元数据。"""
+        before, after = _tree(before), _tree(after)
+        folded_paths = [item[0] for item in folded]
+        folded_set = set(folded_paths)
+        core, auto = [], []
+        for path in self.changes(before, after):
+            if path in folded_set:
+                continue
+            group = auto if any(matches(pattern, path) for pattern in generated) else core
+            group.append(path)
+        body = self._git("diff", "--find-renames", before, after, "--", *core) if core else b""
+        stats = self._git("diff", "--stat", before, after, "--", *auto) if auto else b""
+        folded_stat = self._git("diff", "--stat", before, after, "--", *folded_paths) if folded_paths else b""
+        meta = []
+        for path, status, diff_bytes, before_oid, after_oid in folded:
+            before_bytes, before_sha = self._read_blob(before_oid) if before_oid is not None else (None, None)
+            after_bytes, after_sha = self._read_blob(after_oid)
+            meta.append({
+                "path": path,
+                "status": status,
+                "diff_bytes": diff_bytes,
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "base_tree": before,
+                "tested_tree": after,
+                "hash_source": "git_blob",
+            })
+        return body, stats, folded_stat, meta
 
     def _export_index(self, index, workspace, label):
         for row in _paths(self.repo.git("ls-files", "-s", "-z", index=index)):

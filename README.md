@@ -128,7 +128,7 @@ wb stats
 - **首次启动绑定组合**：例如 `wb run <编号> --profile neon`（默认由 `agy_cli` 的 `gemini-4-neon-medium` 实施、`codex_cli` 的 `gpt-6.3-astra` 独立只读审查），或 `wb run <编号> --profile codex`（两个独立 Codex 进程分工）。组合在 `config.toml` 的 `[profiles]` 下定义，只绑定本次运行，续跑无需再传。
 - **单次切换**：确认允许外发该项目数据后，可在等待审查时执行 `wb run <编号> --runner codex_cli`（可附 `--model <名>`）。模型为空时不传模型参数（采用客户端默认）；切换 Runner 且未指定模型时，使用新 Runner 的 `default_model`。
 - **模型记录与约束**：工作台不会自动降级或切换供应商，也不控制客户端计费方式。记录中的 `requested_model` 来自配置，`actual_model` 来自客户端启动头，无法证实底层模型快照；无法核实时统计标为未知。换机前请核对执行器路径、模型可用性与订阅额度。
-- **提示词字节上限**：Runner 支持 `prompt_max_bytes`（`agy_cli` 默认 `180000`，避免 `stream-json` 单消息过长被静默截断）。超限时实施阶段自动降级为 `diff --stat`；审查阶段或降级后仍超限会触发 `DIFF_LARGE` 暂停。
+- **提示词字节上限**：Runner 支持 `prompt_max_bytes`（`agy_cli` 默认 `180000`，避免 `stream-json` 单消息过长被静默截断）。超限时实施阶段自动降级为 `diff --stat`；审查阶段超 `diff_max_bytes` 或 `prompt_max_bytes` 时，会对单文件差异 ≥ 32 KiB 的普通结构化数据文件（`.json`/`.jsonl`/`.ndjson`/`.csv`/`.tsv`，仅非重命名的新增与修改）自动按体积从大到小折叠为统计与 Git blob SHA-256 摘要（不放宽 `allowed_files`），其余源码与文档仍保持全文审查，折叠后仍超限时触发 `DIFF_LARGE` 暂停。
 
 ### 本机覆盖（`config.local.toml`）
 

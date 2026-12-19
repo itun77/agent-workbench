@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.git_ops import Repository, Snapshots, child_env
+from src.git_ops import AUTO_FOLD_MIN_BYTES, Repository, Snapshots, child_env
 from src.models import Blocked
 
 
@@ -282,3 +283,187 @@ class SnapshotTests(GitFixture):
             self.assertEqual((copy / "app.py").read_text(), "V = 0\n")
             self.assertFalse((copy / "tests/test_old.py").exists())
             self.assertTrue((copy / "tests/test_app.py").is_file())
+
+    def test_fold_candidates_filters_suffix_status_threshold_and_sorts_stably(self):
+        big_del = "\n".join(f'{{"del": {i}, "tag": "removed-{i:05d}-{"d" * 40}"}}' for i in range(600)) + "\n"
+        big_a = "\n".join(f'{{"row": {i}, "val": "alpha-{i:05d}-{"a" * 40}"}}' for i in range(600)) + "\n"
+        big_b = "\n".join(f'{{"row": {i}, "val": "bravo-{i:05d}-{"b" * 40}"}}' for i in range(600)) + "\n"
+        big_larger = '{"k": "' + ("c" * (AUTO_FOLD_MIN_BYTES + 8192)) + '"}\n'
+        self.put("deleted.json", big_del)
+        start = self.snapshots()
+        (self.root / "deleted.json").unlink()
+        self.put("small.json", '{"ok": true}\n')
+        self.put("z_tie.json", big_a)
+        self.put("a_tie.json", big_b)
+        self.put("largest.csv", "col\n" + ("1234567890\n" * 4000))
+        self.put("ignored.xml", "<root>" + ("x" * (AUTO_FOLD_MIN_BYTES + 2048)) + "</root>\n")
+        self.put("ignored.svg", "<svg>" + ("x" * (AUTO_FOLD_MIN_BYTES + 2048)) + "</svg>\n")
+        self.put("big_code.py", "X = '" + ("x" * (AUTO_FOLD_MIN_BYTES + 2048)) + "'\n")
+        self.put("gen.json", big_larger)
+        end = self.snap.snapshot()
+
+        candidates = self.snap.fold_candidates(start, end, generated=["gen.json"])
+        self.assertEqual([c[0] for c in candidates], ["largest.csv", "a_tie.json", "z_tie.json"])
+        self.assertTrue(all(c[1] == "A" for c in candidates))
+
+        body, auto_stat, folded_stat, meta = self.snap.patch_with_folded(
+            start, end, ["gen.json"], candidates[:1])
+        self.assertIn(b"gen.json", auto_stat)
+        self.assertIn(b"largest.csv", folded_stat)
+        self.assertNotIn(b"diff --git a/largest.csv", body)
+        self.assertIn(b"diff --git a/big_code.py", body)
+        self.assertIn(b"diff --git a/deleted.json", body)
+        self.assertEqual(len(meta), 1)
+        self.assertEqual(meta[0]["hash_source"], "git_blob")
+        self.assertIsNone(meta[0]["before_bytes"])
+        self.assertIsNone(meta[0]["before_sha256"])
+
+    def test_fold_candidates_rejects_typechange_and_rename_to_code(self):
+        big = '{"k": "' + ("v" * (AUTO_FOLD_MIN_BYTES + 2048)) + '"}\n'
+        self.put("rename_me.json", big)
+        self.put("type_me.json", "before\n")
+        start = self.snapshots()
+        # 数据文件改名为源码文件：changes(--no-renames) 拆为 D(rename_me.json) + A(rename_me.py)，均不可折叠
+        (self.root / "rename_me.json").rename(self.root / "rename_me.py")
+        end_rename = self.snap.snapshot()
+        self.assertEqual(self.snap.fold_candidates(start, end_rename, generated=[]), [])
+
+        # 在临时索引中构造 100644 -> 120000 类型变化（不依赖系统符号链接权限）
+        idx = self.run / "typechange.index"
+        self.repo.git("read-tree", start, index=idx)
+        target_oid = self.repo.git("hash-object", "-w", "--stdin",
+                                   data=b"link_target.json").decode().strip()
+        self.repo.git("update-index", "--cacheinfo", f"120000,{target_oid},type_me.json", index=idx)
+        type_tree = self.repo.git("write-tree", index=idx).decode().strip()
+        self.assertEqual(self.snap.changes(start, type_tree)["type_me.json"], "T")
+        self.assertEqual(self.snap.fold_candidates(start, type_tree, generated=[]), [])
+
+    def test_patch_with_folded_hashes_match_git_blob_under_autocrlf(self):
+        self.git("config", "core.autocrlf", "true")
+        before_lf = ("{\"v\": \"" + ("0" * 80) + "\"}\n") * 500
+        after_lf = ("{\"v\": \"" + ("1" * 80) + "\"}\n") * 500
+        self.put("records.jsonl", before_lf.replace("\n", "\r\n"))
+        start = self.snapshots()
+        self.put("records.jsonl", after_lf.replace("\n", "\r\n"))
+        end = self.snap.snapshot()
+
+        disk_bytes = (self.root / "records.jsonl").read_bytes()
+        self.assertGreater(len(disk_bytes), len(after_lf.encode()))
+        candidates = self.snap.fold_candidates(start, end, generated=[])
+        self.assertEqual([c[0] for c in candidates], ["records.jsonl"])
+        _, _, _, meta = self.snap.patch_with_folded(start, end, [], candidates)
+        item = meta[0]
+        self.assertEqual(item["status"], "M")
+        self.assertEqual(item["hash_source"], "git_blob")
+        self.assertEqual(item["base_tree"], start)
+        self.assertEqual(item["tested_tree"], end)
+        self.assertEqual(item["before_bytes"], len(before_lf.encode()))
+        self.assertEqual(item["after_bytes"], len(after_lf.encode()))
+        self.assertEqual(item["before_sha256"], hashlib.sha256(before_lf.encode()).hexdigest())
+        self.assertEqual(item["after_sha256"], hashlib.sha256(after_lf.encode()).hexdigest())
+        self.assertNotEqual(item["after_bytes"], len(disk_bytes))
+
+    def test_fold_candidates_excludes_renamed_data_files_and_defers_blob_reads(self):
+        lines_a = [f'{{"i": {i}, "v": "{"a" * 80}"}}' for i in range(800)]
+        lines_m = [f'{{"i": {i}, "v": "{"m" * 80}"}}' for i in range(600)]
+        self.put("a.json", "\n".join(lines_a) + "\n")
+        self.put("m_old.json", "\n".join(lines_m) + "\n")
+        start = self.snapshots()
+
+        (self.root / "a.json").rename(self.root / "b.json")
+        (self.root / "m_old.json").unlink()
+        lines_m[0] = '{"i": 0, "v": "edited"}'
+        self.put("m_new.json", "\n".join(lines_m) + "\n")
+        self.put("small.json", '{"ok": true}\n')
+        self.put("c.json", '{"k": "' + ("c" * (AUTO_FOLD_MIN_BYTES + 16384)) + '"}\n')
+        end = self.snap.snapshot()
+
+        cat_calls = []
+        real_git = self.snap._git
+
+        def spy_git(*args, **kwargs):
+            if args and args[0] == "cat-file":
+                cat_calls.append(args)
+            return real_git(*args, **kwargs)
+
+        with patch.object(self.snap, "_git", side_effect=spy_git):
+            candidates = self.snap.fold_candidates(start, end, generated=[])
+            self.assertEqual([c[0] for c in candidates], ["c.json"])
+            self.assertEqual(cat_calls, [])
+            body, _, _, meta = self.snap.patch_with_folded(start, end, [], candidates)
+            self.assertEqual(len(cat_calls), 1)
+        self.assertIn(b"rename from a.json", body)
+        self.assertIn(b"rename to b.json", body)
+        self.assertIn(b"rename from m_old.json", body)
+        self.assertIn(b"rename to m_new.json", body)
+        self.assertNotIn(b"diff --git a/c.json", body)
+        self.assertEqual([m["path"] for m in meta], ["c.json"])
+
+    def test_fold_candidates_excludes_rename_across_generated_files(self):
+        payload = "\n".join(f'{{"k": {i}, "v": "{"g" * 80}"}}' for i in range(500)) + "\n"
+        self.put("gen.json", payload)
+        start = self.snapshots()
+        (self.root / "gen.json").rename(self.root / "data.json")
+        end = self.snap.snapshot()
+        self.assertEqual(self.snap.fold_candidates(start, end, generated=["gen.json"]), [])
+
+    def test_fold_candidates_excludes_executable_and_mode_changed_data_files(self):
+        before = "\n".join(f'{{"k": {i}, "v": "{"0" * 80}"}}' for i in range(500)) + "\n"
+        after = "\n".join(f'{{"k": {i}, "v": "{"1" * 80}"}}' for i in range(500)) + "\n"
+        self.put("chmod_me.json", before)
+        start = self.snapshots()
+
+        # 在临时索引中构造 100644 -> 100755 修改与 100755 新增（跨平台不依赖文件系统可执行位）
+        idx = self.run / "mode.index"
+        self.repo.git("read-tree", start, index=idx)
+        after_oid = self.repo.git("hash-object", "-w", "--stdin", data=after.encode()).decode().strip()
+        self.repo.git("update-index", "--cacheinfo", f"100755,{after_oid},chmod_me.json", index=idx)
+        self.repo.git("update-index", "--add", "--cacheinfo", f"100755,{after_oid},exec_new.json", index=idx)
+        end = self.repo.git("write-tree", index=idx).decode().strip()
+        self.assertEqual(self.snap.fold_candidates(start, end, generated=[]), [])
+
+    def test_fold_candidates_excludes_file_directory_replacement_both_directions(self):
+        big_json = "\n".join(
+            f'{{"row": {i}, "payload": "data-{i:05d}-{"d" * 40}"}}' for i in range(600)
+        ) + "\n"
+        big_code = "\n".join(
+            f"def func_{i:04d}(): return {i} + {i * 3}  # code_{i:05d}_{'c' * 30}" for i in range(600)
+        ) + "\n"
+        self.put("records", "old file\n")
+        self.put("gen_dir", "old generated file\n")
+        self.put("small_target.json/old.py", big_code)
+        self.put("big_target.json/old.txt", "old entry\n")
+        self.put("gen_target.json/auto.lock", "old lock\n")
+        start = self.snapshots()
+
+        # 正向：文件替换为同名目录（含嵌套路径及 generated_files 冲突）
+        (self.root / "records").unlink()
+        self.put("records/nested/new.json", big_json)
+        (self.root / "gen_dir").unlink()
+        self.put("gen_dir/new.json", big_json)
+
+        # 反向：目录替换为同名数据文件（含小文件被大源码删改放大、大文件自身冲突及 generated_files 冲突）
+        (self.root / "small_target.json/old.py").unlink()
+        (self.root / "small_target.json").rmdir()
+        self.put("small_target.json", '{"small": 1}\n')
+        (self.root / "big_target.json/old.txt").unlink()
+        (self.root / "big_target.json").rmdir()
+        self.put("big_target.json", big_json)
+        (self.root / "gen_target.json/auto.lock").unlink()
+        (self.root / "gen_target.json").rmdir()
+        self.put("gen_target.json", big_json)
+
+        # 无前缀冲突的同批次大型数据文件仍应正常入选并被折叠
+        self.put("unrelated.json", big_json)
+        end = self.snap.snapshot()
+
+        generated = ["gen_dir", "gen_target.json/auto.lock"]
+        candidates = self.snap.fold_candidates(start, end, generated=generated)
+        self.assertEqual([c[0] for c in candidates], ["unrelated.json"])
+        body, _, folded_stat, meta = self.snap.patch_with_folded(start, end, generated, candidates)
+        self.assertNotIn(b"diff --git a/unrelated.json", body)
+        self.assertIn(b"diff --git a/records/nested/new.json", body)
+        self.assertIn(b"diff --git a/small_target.json ", body)
+        self.assertIn(b"unrelated.json", folded_stat)
+        self.assertNotIn(b"old.py", folded_stat)
+        self.assertEqual([m["path"] for m in meta], ["unrelated.json"])

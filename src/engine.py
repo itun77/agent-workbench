@@ -461,6 +461,50 @@ class Engine:
             extra = spec.get("test_args", [])
         return {name: self.cfg["test_suites"][name] + extra for name in names}
 
+    def _fold_review(self, before, after, template, rules, name, limit, body, size=None):
+        """审查超限时按单文件差异从大到小自动折叠结构化数据文件，并复验正文与提示词上限。"""
+        diff_limit = self.cfg["diff_max_bytes"]
+        candidates = self.snap.fold_candidates(before, after, self.cfg["generated_files"])
+        if not candidates:
+            if len(body) > diff_limit:
+                raise Blocked(R.DIFF_LARGE, f"审查正文 {len(body)} 字节")
+            raise Blocked(R.DIFF_LARGE,
+                          f"审查提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
+        folded = []
+        count = 0
+        folded_text = ""
+        folded_meta = []
+        total_diff = len(body)
+        # 按当前超出量批量选取足够多的最大候选文件，避免逐文件重复执行 git diff。
+        while count < len(candidates):
+            need = max(0, total_diff - diff_limit)
+            if limit is not None and size is not None:
+                need = max(need, size - limit)
+            shed = 0
+            while count < len(candidates) and (shed == 0 or shed < need):
+                item = candidates[count]
+                folded.append(item)
+                shed += item[2]
+                count += 1
+            body, stats, folded_stat, folded_meta = self.snap.patch_with_folded(
+                before, after, self.cfg["generated_files"], folded)
+            folded_text = context.format_folded(folded_stat, folded_meta)
+            # 折叠摘要（含标题、换行与 generated_files 统计段）计入 diff 预算，与落盘补丁保持同一字节口径。
+            total_diff = len(context.serialize_folded_patch(body, stats, folded_text))
+            if total_diff > diff_limit:
+                size = None
+                continue
+            prompt, digest = context.build(self.root, self.folder, "review", template, self.s,
+                                           self.specs[self.key], self._commands(), body, stats,
+                                           rules, folded=folded_text)
+            size = len(prompt.encode("utf-8"))
+            if limit is None or size <= limit:
+                return body, stats, folded_text, folded_meta, prompt, digest
+        if total_diff > diff_limit:
+            raise Blocked(R.DIFF_LARGE, f"审查正文 {total_diff} 字节")
+        raise Blocked(R.DIFF_LARGE,
+                      f"审查提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
+
     def _dispatch(self):
         s, t = self.s, self.task
         tree = self._tree()
@@ -470,14 +514,12 @@ class Engine:
             return self._run("TEST")
         body, stats = self.snap.patch(t["tree_pre"], tree, self.cfg["generated_files"])
         degraded = False
-        if len(body) > self.cfg["diff_max_bytes"]:
-            if review:
-                raise Blocked(R.DIFF_LARGE, f"审查正文 {len(body)} 字节")
+        folded_text = ""
+        folded_meta = []
+        if not review and len(body) > self.cfg["diff_max_bytes"]:
             body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
             stats = b""
             degraded = True
-        if self.factory is None:
-            return self._pause(R.RUNNER_FAILED, "未传入 Runner 工厂")
         role = self.step.lower()
         cfg = self.config["roles"][role]
         selection = route(self.config, s["role_overrides"], role)
@@ -486,30 +528,42 @@ class Engine:
         rules = ""
         if (self.repo.root / "AGENTS.md").exists():
             rules = read_design(self.repo.root, "AGENTS.md").decode("utf-8")
-        prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
-                                       self.specs[self.key], self._commands(), body, stats, rules)
         limit = prompt_limit(backend)
-        size = len(prompt.encode("utf-8"))
-        if limit is not None and size > limit:
-            if not review and not degraded:
-                body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
-                stats = b""
-                prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
-                                               self.specs[self.key], self._commands(), body, stats, rules)
-                size = len(prompt.encode("utf-8"))
-            if size > limit:
-                label = "审查提示词" if review else "实施提示词"
-                raise Blocked(R.DIFF_LARGE,
-                              f"{label} {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
+        if review and len(body) > self.cfg["diff_max_bytes"]:
+            body, stats, folded_text, folded_meta, prompt, digest = self._fold_review(
+                t["tree_pre"], tree, cfg["prompt"], rules, name, limit, body)
+        else:
+            prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
+                                           self.specs[self.key], self._commands(), body, stats, rules)
+            size = len(prompt.encode("utf-8"))
+            if limit is not None and size > limit:
+                if review:
+                    body, stats, folded_text, folded_meta, prompt, digest = self._fold_review(
+                        t["tree_pre"], tree, cfg["prompt"], rules, name, limit, body, size)
+                else:
+                    if not degraded:
+                        body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
+                        stats = b""
+                        prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
+                                                       self.specs[self.key], self._commands(), body, stats, rules)
+                        size = len(prompt.encode("utf-8"))
+                    if size > limit:
+                        raise Blocked(R.DIFF_LARGE,
+                                      f"实施提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
+        if self.factory is None:
+            return self._pause(R.RUNNER_FAILED, "未传入 Runner 工厂")
         prefix = self._reserve(self.step) + ("_review" if review else "_impl")
         if review:
-            (self.folder / (prefix + ".patch")).write_bytes(body + stats)
+            (self.folder / (prefix + ".patch")).write_bytes(
+                context.serialize_folded_patch(body, stats, folded_text))
         prompt_file = prefix + "_prompt.md"
         with (self.folder / prompt_file).open("x", encoding="utf-8", newline="\n") as f:
             f.write(prompt)
         output = prefix + (".md" if review else ".log")
+        extra_event = {"folded_files": folded_meta} if folded_meta else {}
         event = self._event(self.step, runner=name, requested_model=model, prompt_sha=digest,
-                            prompt=prompt_file, output=output, tree=tree, protocol=backend.get("protocol"))
+                            prompt=prompt_file, output=output, tree=tree, protocol=backend.get("protocol"),
+                            **extra_event)
         runner = self.factory(name, backend)
         copy_dir = None
         workdir = self.repo.root

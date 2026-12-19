@@ -1338,3 +1338,308 @@ full = {argv(final)}
         persisted_ctrl = persisted["tasks"]["T1"]["history"][-1]["tests"][0]["control"]
         self.assertEqual(persisted_ctrl["synced_files"], ["tests/test_app.py", "tests/data_new.txt"])
         self.assertEqual(persisted_ctrl["removed_files"], ["tests/data_old.txt"])
+
+    def test_review_auto_folds_oversized_data_keeps_small_and_code_inline(self):
+        self.configure(limit=40000)
+        task = dict(self.task, allowed_files=["a.txt", "small.json", "big.json"])
+        self.init(task)
+        big_payload = json.dumps({"rows": ["x" * 100 for _ in range(420)]}, indent=2) + "\n"
+
+        def edit():
+            self.put("a.txt", "updated code\n")
+            self.put("small.json", '{"small": 1}\n')
+            self.put("big.json", big_payload)
+            return "done"
+
+        self.fake.actions = [edit, PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        review_prompt = self.calls[1][3]
+        self.assertIn("已自动折叠的数据差异", review_prompt)
+        self.assertIn("hash_source=git_blob", review_prompt)
+        self.assertIn('"path": "big.json"', review_prompt)
+        self.assertNotIn("diff --git a/big.json", review_prompt)
+        self.assertIn("diff --git a/a.txt", review_prompt)
+        self.assertIn("diff --git a/small.json", review_prompt)
+
+        review_event = next(e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        self.assertEqual([item["path"] for item in review_event["folded_files"]], ["big.json"])
+        self.assertEqual(review_event["folded_files"][0]["status"], "A")
+        self.assertEqual(review_event["folded_files"][0]["hash_source"], "git_blob")
+        patch_file = (self.folder / review_event["output"]).with_suffix(".patch").read_text(encoding="utf-8")
+        self.assertIn("已自动折叠的数据差异", patch_file)
+        self.assertNotIn("diff --git a/big.json", patch_file)
+        self.assertIn("diff --git a/a.txt", patch_file)
+
+    def test_review_exact_limit_does_not_fold_and_scope_beats_fold(self):
+        big_payload = json.dumps({"rows": ["v" * 100 for _ in range(360)]}, indent=2) + "\n"
+        task = dict(self.task, allowed_files=["exact.json"])
+        self.configure(limit=200000)
+        s0 = self.init(task)
+        self.put("exact.json", big_payload)
+        from src.git_ops import Repository, Snapshots
+        snap = Snapshots(Repository(self.root), self.folder, 1)
+        exact_tree = snap.snapshot()
+        exact_diff_len = len(snap.patch(s0["tree_run_start"], exact_tree, ["auto.lock"])[0])
+        snap.rollback(s0["tree_run_start"], Repository(self.root).baseline())
+        self.execute("abort")
+
+        # 差异字节数恰好等于 diff_max_bytes 时不应折叠
+        self.configure(limit=exact_diff_len)
+        self.init(task)
+        self.fake.actions = [self.change(big_payload, "exact.json"), PASS]
+        s1 = self.execute()
+        self.assertEqual(s1["status"], "DONE")
+        self.assertNotIn("已自动折叠的数据差异", self.calls[-1][3])
+        review_event = next(e for e in s1["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        self.assertNotIn("folded_files", review_event)
+
+        # 越界的大型 JSON 必须优先触发 scope_violation，不得绕过白名单
+        (self.root / "exact.json").unlink()
+        self.configure(limit=20000)
+        self.init(dict(self.task, allowed_files=["a.txt"]))
+        self.fake.actions = [self.change(big_payload, "outside.json")]
+        s2 = self.execute()
+        self.assertEqual(s2["status"], "PAUSED")
+        self.assertEqual(s2["pause_reason"], "scope_violation")
+
+    def test_review_prompt_max_bytes_folds_data_and_blocks_if_summary_over(self):
+        (self.home / "config.local.toml").write_text(
+            '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n'
+            '[runners.agy_cli]\nprompt_max_bytes = 20000\n',
+            encoding="utf-8",
+        )
+        self.configure(limit=200000)
+        task = dict(self.task, allowed_files=["a.txt", "big.json"])
+        self.init(task)
+        big_payload = json.dumps({"rows": ["p" * 100 for _ in range(380)]}, indent=2) + "\n"
+
+        def edit():
+            self.put("a.txt", "small change\n")
+            self.put("big.json", big_payload)
+            return "done"
+
+        self.fake.actions = [edit, PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        review_prompt = self.calls[1][3]
+        self.assertIn("已自动折叠的数据差异", review_prompt)
+        self.assertLessEqual(len(review_prompt.encode("utf-8")), 20000)
+
+        # 折叠摘要本身超过 diff_max_bytes 时必须暂停，不得无限截断
+        self.commit()
+        self.configure(limit=300)
+        self.init(dict(self.task, allowed_files=["big2.json"]))
+        self.fake.actions = [self.change(big_payload, "big2.json"), PASS]
+        s2 = self.execute()
+        self.assertEqual(s2["status"], "PAUSED")
+        self.assertEqual(s2["pause_reason"], "diff_too_large")
+
+    def test_review_resumes_paused_diff_too_large_and_manual_packet_shows_folded(self):
+        from src.runners import make_runner
+        self.configure(limit=20000)
+        task = dict(self.task, allowed_files=["a.txt", "big.json"])
+        self.init(task)
+        big_payload = json.dumps({"rows": ["m" * 100 for _ in range(400)]}, indent=2) + "\n"
+
+        def edit():
+            self.put("a.txt", "note\n")
+            self.put("big.json", big_payload)
+            return "done"
+
+        # 模拟旧版引擎已停在 PAUSED / REVIEW / diff_too_large 的历史运行状态
+        self.fake.actions = [edit, "WAIT"]
+        s = self.execute()
+        self.assertEqual(s["status"], "WAITING_MANUAL")
+        state = json.loads(self.state_path.read_bytes())
+        state.update(status="PAUSED", current_step="REVIEW", pause_reason="diff_too_large",
+                     pause_detail="审查正文 45000 字节", manual_pending=None, post=None)
+        rev = state["tasks"]["T1"]["history"].pop()
+        state["tasks"]["T1"]["seq"] -= 1
+        (self.folder / rev["prompt"]).unlink()
+        (self.folder / rev["output"]).with_suffix(".patch").unlink()
+        self.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # 恢复旧运行且使用手工审查渠道：应自动折叠并把一致证据写入 manual_packet.md
+        s2 = Engine(self.engine, make_runner, home=self.home).execute(self.rid)
+        self.assertEqual(s2["status"], "WAITING_MANUAL")
+        packet = Path(s2["manual_pending"]["packet"]).read_text(encoding="utf-8")
+        self.assertIn("已自动折叠的数据差异", packet)
+        self.assertIn('"path": "big.json"', packet)
+        self.assertNotIn("diff --git a/big.json", packet)
+        (self.folder / s2["manual_pending"]["output"]).write_text(PASS, encoding="utf-8")
+        s3 = Engine(self.engine, make_runner, home=self.home).execute(self.rid)
+        self.assertEqual(s3["status"], "DONE")
+
+    def test_review_folded_modified_file_in_agy_copy_allows_blocked_and_records_both_hashes(self):
+        import hashlib
+        before_json = json.dumps({"rows": ["0" * 100 for _ in range(360)]}, indent=2) + "\n"
+        after_json = json.dumps({"rows": ["1" * 100 for _ in range(360)]}, indent=2) + "\n"
+        self.put("data.json", before_json)
+        self.commit()
+        (self.home / "config.local.toml").write_text(
+            '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n',
+            encoding="utf-8",
+        )
+        self.configure(limit=20000)
+        task = dict(self.task, allowed_files=["data.json"])
+        self.init(task)
+
+        seen = {}
+        orig_run = self.fake.run
+
+        def inspect_copy(prompt, workdir, output_file, model, timeout_sec, step):
+            if step == "REVIEW":
+                seen["has_git"] = (workdir / ".git").exists()
+                seen["data_exists"] = (workdir / "data.json").is_file()
+            return orig_run(prompt, workdir, output_file, model, timeout_sec, step)
+
+        self.fake.run = inspect_copy
+        self.fake.actions = [
+            self.change(after_json, "data.json"),
+            "审查副本无旧版本历史，无法核对修改差异\nVERDICT: BLOCKED\nSUMMARY: 缺少旧版本差异证据",
+        ]
+        s = self.execute()
+        self.assertEqual(s["status"], "PAUSED")
+        self.assertEqual(s["pause_reason"], "review_blocked")
+        self.assertFalse(seen["has_git"])
+        self.assertTrue(seen["data_exists"])
+        review_event = next(e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        meta = review_event["folded_files"][0]
+        self.assertEqual(meta["status"], "M")
+        self.assertEqual(meta["before_sha256"], hashlib.sha256(before_json.encode()).hexdigest())
+        self.assertEqual(meta["after_sha256"], hashlib.sha256(after_json.encode()).hexdigest())
+        # 校验真实审查模板已包含自动折叠数据文件的只读与 BLOCKED 约束
+        real_template = (ENGINE_ROOT / "prompts/review.md").read_text(encoding="utf-8")
+        self.assertIn("已自动折叠的数据差异", real_template)
+        self.assertIn("hash_source=git_blob", real_template)
+        self.assertIn("BLOCKED", real_template)
+
+    def test_review_rename_data_file_with_new_large_json_only_folds_new_file(self):
+        rows = [f'  "{"r" * 90}-{i:04d}"' for i in range(800)]
+        original_json = "[\n" + ",\n".join(rows) + "\n]\n"
+        self.put("a.json", original_json)
+        self.commit()
+        self.configure(limit=40000)
+        task = dict(self.task, allowed_files=["a.json", "b.json", "c.json"])
+        self.init(task)
+        new_big = json.dumps({"rows": ["c" * 100 for _ in range(460)]}, indent=2) + "\n"
+
+        # 场景 1：大型 JSON 纯改名 + 新增大型 JSON，仅折叠新增文件，重命名保持紧凑内联
+        def rename_and_add():
+            (self.root / "a.json").rename(self.root / "b.json")
+            self.put("c.json", new_big)
+            return "done"
+
+        self.fake.actions = [rename_and_add, PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        review_prompt = self.calls[1][3]
+        self.assertIn("rename from a.json", review_prompt)
+        self.assertIn("rename to b.json", review_prompt)
+        self.assertNotIn("diff --git a/c.json", review_prompt)
+        review_event = next(e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        self.assertEqual([item["path"] for item in review_event["folded_files"]], ["c.json"])
+
+        # 场景 2：大型 JSON 改名并小幅修改内容 + 新增大型 JSON，同样不误拆重命名
+        self.commit()
+        self.init(dict(self.task, allowed_files=["b.json", "d.json", "e.json"]))
+
+        def rename_modify_and_add():
+            (self.root / "b.json").unlink()
+            modified_rows = list(rows)
+            modified_rows[0] = '  "edited-first-row"'
+            self.put("d.json", "[\n" + ",\n".join(modified_rows) + "\n]\n")
+            self.put("e.json", new_big)
+            return "done"
+
+        self.fake.actions = [rename_modify_and_add, PASS]
+        s2 = self.execute()
+        self.assertEqual(s2["status"], "DONE")
+        review_prompt2 = self.calls[-1][3]
+        self.assertIn("rename from b.json", review_prompt2)
+        self.assertIn("rename to d.json", review_prompt2)
+        self.assertIn("edited-first-row", review_prompt2)
+        self.assertNotIn("diff --git a/e.json", review_prompt2)
+        review_event2 = next(e for e in s2["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        self.assertEqual([item["path"] for item in review_event2["folded_files"]], ["e.json"])
+
+    def test_review_folded_budget_counts_exact_serialized_section(self):
+        from src import context as ctx
+        from src.git_ops import Repository, Snapshots
+
+        big_payload = json.dumps({"rows": ["b" * 100 for _ in range(380)]}, indent=2) + "\n"
+        task = dict(self.task, allowed_files=["big.json"])
+        self.configure(limit=200000)
+        s0 = self.init(task)
+        self.put("big.json", big_payload)
+        snap = Snapshots(Repository(self.root), self.folder, 1)
+        tree = snap.snapshot()
+        cands = snap.fold_candidates(s0["tree_run_start"], tree, ["auto.lock"])
+        _, _, folded_stat, folded_meta = snap.patch_with_folded(
+            s0["tree_run_start"], tree, ["auto.lock"], cands)
+        folded_text = ctx.format_folded(folded_stat, folded_meta)
+        raw_text_len = len(folded_text.encode("utf-8"))
+        section_len = len(f"已自动折叠的数据差异\n\n{folded_text}\n".encode("utf-8"))
+        self.assertGreater(section_len, raw_text_len)
+        snap.rollback(s0["tree_run_start"], Repository(self.root).baseline())
+        self.execute("abort")
+
+        # 上限仅够纯正文而不含标题与换行时必须暂停
+        self.configure(limit=raw_text_len)
+        self.init(task)
+        self.fake.actions = [self.change(big_payload, "big.json"), PASS]
+        s1 = self.execute()
+        self.assertEqual(s1["status"], "PAUSED")
+        self.assertEqual(s1["pause_reason"], "diff_too_large")
+
+        # 提高到恰好等于实际序列化字节数时可正常通过，且落盘补丁长度严格不超上限
+        self.configure(limit=section_len)
+        s2 = self.execute()
+        self.assertEqual(s2["status"], "DONE")
+        review_event = next(e for e in s2["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        patch_bytes = (self.folder / review_event["output"]).with_suffix(".patch").read_bytes()
+        self.assertEqual(len(patch_bytes), section_len)
+
+    def test_review_folded_budget_includes_generated_stats(self):
+        from src import context as ctx
+        from src.git_ops import Repository, Snapshots
+
+        big_payload = json.dumps({"rows": ["s" * 100 for _ in range(380)]}, indent=2) + "\n"
+        task = dict(self.task, allowed_files=["big.json"])
+        self.configure(limit=200000)
+        s0 = self.init(task)
+        self.put("auto.lock", "lock-v1\n")
+        self.put("big.json", big_payload)
+        snap = Snapshots(Repository(self.root), self.folder, 1)
+        tree = snap.snapshot()
+        cands = snap.fold_candidates(s0["tree_run_start"], tree, ["auto.lock"])
+        body, stats, folded_stat, folded_meta = snap.patch_with_folded(
+            s0["tree_run_start"], tree, ["auto.lock"], cands)
+        folded_text = ctx.format_folded(folded_stat, folded_meta)
+        without_stats = len(ctx.serialize_folded_patch(body, b"", folded_text))
+        with_stats = len(ctx.serialize_folded_patch(body, stats, folded_text))
+        self.assertGreater(with_stats, without_stats)
+        snap.rollback(s0["tree_run_start"], Repository(self.root).baseline())
+        self.execute("abort")
+
+        def edit():
+            self.put("auto.lock", "lock-v1\n")
+            self.put("big.json", big_payload)
+            return "done"
+
+        # 预算不含 generated_files 统计段时必须暂停
+        self.configure(limit=without_stats)
+        self.init(task)
+        self.fake.actions = [edit, PASS]
+        s1 = self.execute()
+        self.assertEqual(s1["status"], "PAUSED")
+        self.assertEqual(s1["pause_reason"], "diff_too_large")
+
+        # 预算恰好等于含 stats 的实际补丁字节数时通过
+        self.configure(limit=with_stats)
+        s2 = self.execute()
+        self.assertEqual(s2["status"], "DONE")
+        review_event = next(e for e in s2["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
+        patch_bytes = (self.folder / review_event["output"]).with_suffix(".patch").read_bytes()
+        self.assertEqual(len(patch_bytes), with_stats)

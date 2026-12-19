@@ -53,7 +53,37 @@ def timeline(output, protocol, paths):
     return "\n".join([f"实施日志摘录（供交叉核对） {log.name} SHA256 {digest.hexdigest()}", *records[-48:]])
 
 
-def build(root, folder, role, template, state, spec, commands, patch, stats, project_rules):
+FOLDED_HEADING = "已自动折叠的数据差异"
+
+
+def format_folded(folded_stat: bytes, folded_meta: list[dict]) -> str:
+    if not folded_meta:
+        return ""
+    note = (
+        "以下大体积结构化数据文件因审查正文或提示词超限已自动折叠（未放宽 allowed_files 范围；"
+        "before_bytes/after_bytes 与 SHA-256 均按 Git 快照 blob 计算，hash_source=git_blob，"
+        "与工作区换行符及文件内部业务哈希口径不同；diff_bytes 按 Git diff 输出字节数计算）。"
+        "请在只读工作区按需查阅原文件；若修改文件因缺少旧版本差异而无法完成判断，须选择 BLOCKED 并指出所缺资料。"
+    )
+    parts = [note]
+    stat_text = folded_stat.decode("utf-8", errors="replace").strip()
+    if stat_text:
+        parts.append(stat_text)
+    parts.append(json.dumps(folded_meta, ensure_ascii=False, indent=2))
+    return "\n\n".join(parts)
+
+
+def serialize_folded_patch(body: bytes, stats: bytes, folded_text: str) -> bytes:
+    """统一折叠摘要的补丁序列化格式，保证差异预算校验与落盘补丁字节口径一致。"""
+    patch_bytes = body + stats
+    if folded_text:
+        sep = b"\n" if patch_bytes and not patch_bytes.endswith(b"\n") else b""
+        patch_bytes += sep + f"{FOLDED_HEADING}\n\n{folded_text}\n".encode("utf-8")
+    return patch_bytes
+
+
+def build(root, folder, role, template, state, spec, commands, patch, stats, project_rules,
+          folded=""):
     raw = checked_path(root, template).read_bytes()
     task = state["tasks"][spec["id"]]
     sections = [raw.decode("utf-8"), f"步骤 {role.upper()}，独立新会话",
@@ -97,5 +127,7 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
         sections.extend(["上次失败日志", tail(folder / task["failed_log"])])
     if task.get("last_review"):
         sections.extend(["上次独立审查", (folder / task["last_review"]).read_text(encoding="utf-8")])
+    if folded:
+        sections.extend([FOLDED_HEADING, folded])
     sections.extend(["当前差异", patch.decode("utf-8", errors="replace")])
     return "\n\n".join(sections) + "\n", hashlib.sha256(raw).hexdigest()[:12]
