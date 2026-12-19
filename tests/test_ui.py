@@ -1,10 +1,15 @@
 import io
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from src import ui
 from src.cli import Progress as CLIProgress
+
+
+RUN_ID = "20260101-001"
 
 
 class FakeTTY(io.StringIO):
@@ -75,6 +80,9 @@ class UIFormattingTests(unittest.TestCase):
             ("PAUSED (scope_violation)", "!", ui.YELLOW),
             ("BLOCKED", "!", ui.YELLOW),
             ("NO_CHANGES", "!", ui.YELLOW),
+            ("INCONCLUSIVE", "!", ui.YELLOW),
+            ("NOT_REPRODUCED", "!", ui.YELLOW),
+            ("TIMEOUT", "!", ui.YELLOW),
             ("WAITING_MANUAL", ">", ui.CYAN),
             ("CUSTOM_UNKNOWN", "", ""),
         ]
@@ -121,6 +129,41 @@ class UIFormattingTests(unittest.TestCase):
         compact = narrow._format_spinner_line("12:00:00", long_label, 65.0, 1)
         self.assertLess(ui.display_width(compact.lstrip("\r")), 14)
         self.assertIn("(1m05s)", compact)
+
+    def test_format_duration_and_sublines(self):
+        self.assertEqual(ui.format_duration(0), "0.0s")
+        self.assertEqual(ui.format_duration(3.5), "3.5s")
+        self.assertEqual(ui.format_duration(9.96), "10s")
+        self.assertEqual(ui.format_duration(39.4), "39s")
+        self.assertEqual(ui.format_duration(59.6), "1m00s")
+        self.assertEqual(ui.format_duration(63.2), "1m03s")
+        self.assertEqual(ui.format_duration(125.0), "2m05s")
+        self.assertEqual(ui.format_duration(3661.0), "1h01m01s")
+
+        # 纯文本模式：完整保留摘要与 note，无 ANSI 码，且大秒数转为分秒
+        plain = io.StringIO()
+        p_plain = ui.Progress(stream=plain, clock=lambda: "12:00:00", interactive=False)
+        p_plain({"kind": "step_start", "step": "REVIEW", "round": 1, "runner": "codex_cli", "model": "gpt"})
+        p_plain({"kind": "step_end", "step": "REVIEW", "round": 1, "runner": "codex_cli", "model": "gpt",
+                 "status": "BLOCKED", "duration_sec": 65.0, "summary": "第一行\n第二行"})
+        p_plain({"kind": "note", "text": "补充说明"})
+        self.assertNotIn("\x1b[", plain.getvalue())
+        self.assertEqual(plain.getvalue().splitlines(), [
+            "12:00:00   r1 REVIEW codex_cli/gpt ... BLOCKED (1m05s)",
+            "           第一行 第二行",
+            "           补充说明",
+        ])
+
+        # 交互模式：子行淡色显示并按终端列宽截断
+        tty = io.StringIO()
+        p_tty = ui.Progress(stream=tty, clock=lambda: "12:00:00", interactive=True, columns=32)
+        p_tty({"kind": "step_end", "step": "REVIEW", "round": 1, "runner": "codex_cli", "model": "gpt",
+               "status": "REJECT", "duration_sec": 125.0, "summary": "这是一条超过终端宽度的审查摘要用于验证截断"})
+        lines = tty.getvalue().splitlines()
+        self.assertIn("(2m05s)", ui.ANSI_RE.sub("", lines[0]))
+        self.assertIn(ui.DIM, lines[1])
+        self.assertLess(ui.display_width(lines[1]), 32)
+        self.assertTrue(ui.ANSI_RE.sub("", lines[1]).endswith("..."))
 
 
 class UISpinnerLifecycleTests(unittest.TestCase):
@@ -216,7 +259,7 @@ class UISpinnerLifecycleTests(unittest.TestCase):
         started_thread = None
 
         class FakeEngine:
-            def __init__(self, root, factory, on_progress=None):
+            def __init__(self, root, factory, on_progress=None, home=None):
                 self.on_progress = on_progress
 
             def execute(self, *args, **kwargs):
@@ -226,12 +269,13 @@ class UISpinnerLifecycleTests(unittest.TestCase):
                 started_thread = self.on_progress._thread
                 raise KeyboardInterrupt
 
-        with (mock.patch.object(cli, "Engine", FakeEngine),
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(cli, "Engine", FakeEngine),
               mock.patch.object(ui, "_enable_windows_vt", return_value=True),
               mock.patch.dict("os.environ", {"NO_COLOR": "", "TERM": "xterm"}, clear=False),
               mock.patch("sys.stdout", buf)):
             with self.assertRaises(KeyboardInterrupt):
-                cli.main(["run", "20261218-001"])
+                cli.main(["run", RUN_ID], home=Path(tmp) / "home")
 
         self.assertIsNotNone(started_thread)
         self.assertFalse(started_thread.is_alive())
@@ -263,7 +307,7 @@ class UISpinnerLifecycleTests(unittest.TestCase):
         tty = FakeTTY(tty=True, encoding="utf-8")
 
         class BoomEngine:
-            def __init__(self, root, factory, on_progress=None):
+            def __init__(self, root, factory, on_progress=None, home=None):
                 self.on_progress = on_progress
 
             def execute(self, *args, **kwargs):
@@ -271,12 +315,13 @@ class UISpinnerLifecycleTests(unittest.TestCase):
                                   "runner": "codex_cli", "model": "gpt-5.4"})
                 raise RuntimeError("original failure")
 
-        with (mock.patch.object(cli, "Engine", BoomEngine),
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(cli, "Engine", BoomEngine),
               mock.patch.object(ui, "_enable_windows_vt", return_value=True),
               mock.patch.object(ui.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")),
               mock.patch.dict("os.environ", {"NO_COLOR": "", "TERM": "xterm"}, clear=False),
               mock.patch("sys.stdout", tty)):
             with self.assertRaisesRegex(RuntimeError, "original failure"):
-                cli.main(["run", "20261218-001"])
+                cli.main(["run", RUN_ID], home=Path(tmp) / "home")
 
         self.assertTrue(tty.getvalue().endswith(" ... \n"))

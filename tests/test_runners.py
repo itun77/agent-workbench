@@ -19,6 +19,7 @@ class ProcessTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+        self.wb_home = self.base / "wb_home"
         self.workspace = self.base / "project"
         self.workspace.mkdir()
         self.output = self.base / "01_review.md"
@@ -119,7 +120,7 @@ print('VERDICT: REJECT\\nSUMMARY: ignored',file=sys.stderr)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
-        cfg = load_config()["runners"]["codex_cli"]
+        cfg = load_config(home=self.wb_home)["runners"]["codex_cli"]
         cmd = cfg["cmd"]
         pos = cmd.index("exec") + 1
         cmd[pos:pos] = [
@@ -179,7 +180,7 @@ print('VERDICT: REJECT\\nSUMMARY: ignored',file=sys.stderr)
                 ("run_command", "", "OK\n")]):
             steps.append(json.dumps({"event": "step_update", "step_update": {
                 "step_index": i, "state": "DONE", "tool_name": tool,
-                "tool_info": {"parameters": {"TargetFile": "D:/project/" + path},
+                "tool_info": {"parameters": {"TargetFile": (self.workspace / path).as_posix()},
                               "output": output}}}))
         logs.with_suffix(".stdout.log").write_text("\n".join(steps), encoding="utf8")
         for protocol in ["codex", "agy"]:
@@ -197,7 +198,7 @@ assert json.loads(sys.stdin.buffer.readline()) == {"event":"user","message":{"co
 print(json.dumps({"event":"init","init":{"model":"gemini-4-neon-medium"}}))
 print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"edited"}}))
 """, encoding="utf8")
-        cfg = load_config()["runners"]["agy_cli"]
+        cfg = load_config(home=self.wb_home)["runners"]["agy_cli"]
         cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
         result = SubprocessRunner(cfg).run("hello\nworld", self.workspace, self.output,
                                            "gemini-4-neon-medium", 10, "IMPLEMENT")
@@ -209,16 +210,18 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"edit
     def test_agy_timeline_supports_edit_file_and_path_param(self):
         from src.context import timeline
         logs = self.base / "02_impl.log"
+        test_path = (self.workspace / "tests/test_a.py").as_posix()
+        app_path = (self.workspace / "app.py").as_posix().replace("/", "\\")
         steps = [
             json.dumps({"event": "step_update", "step_update": {
                 "step_index": 0, "state": "DONE", "tool_name": "write_file",
-                "tool_info": {"parameters": {"Path": "D:/project/tests/test_a.py"}}}}),
+                "tool_info": {"parameters": {"Path": test_path}}}}),
             json.dumps({"event": "step_update", "step_update": {
                 "step_index": 1, "state": "DONE", "tool_name": "run_command",
                 "tool_info": {"output": "FAILED (failures=1)\n"}}}),
             json.dumps({"event": "step_update", "step_update": {
                 "step_index": 2, "state": "DONE", "tool_name": "edit_file",
-                "tool_info": {"parameters": {"Path": "D:\\project\\app.py"}}}}),
+                "tool_info": {"parameters": {"Path": app_path}}}}),
             json.dumps({"event": "step_update", "step_update": {
                 "step_index": 3, "state": "DONE", "tool_name": "run_command",
                 "tool_info": {"output": "OK\n"}}}),
@@ -246,7 +249,7 @@ Path({str(captured)!r}).write_text(
 )
 print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
 """, encoding="utf8")
-        cfg = load_config()["runners"]["agy_cli"]
+        cfg = load_config(home=self.wb_home)["runners"]["agy_cli"]
         cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
         runner = SubprocessRunner(cfg)
 
@@ -314,7 +317,7 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
                 self.assertFalse(out.exists())
 
         # IMPLEMENT 侧若出现 denied_actions 也应报错，不静默放行半成品
-        cfg_impl = load_config()["runners"]["agy_cli"]
+        cfg_impl = load_config(home=self.wb_home)["runners"]["agy_cli"]
         impl_prog = self.base / "agy_impl_denied.py"
         impl_prog.write_text(
             'import json\n'
@@ -340,7 +343,7 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
         marker = self.base / "should_not_run"
         program = self.base / "probe.py"
         program.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding="utf8")
-        cfg = load_config()["runners"]["agy_cli"]
+        cfg = load_config(home=self.wb_home)["runners"]["agy_cli"]
         cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
         cfg["prompt_max_bytes"] = 16
         out = self.base / "too_big.md"

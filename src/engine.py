@@ -10,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import context, report
-from .config import (ENGINE_ROOT, checked_path, load_config, load_project, parse_tasks,
-                     read_design, validate_tasks)
+from .config import (ENGINE_ROOT, checked_path, load_config, load_project, matches, parse_tasks,
+                     read_design, resolve_home, validate_tasks)
 from .git_ops import Repository, Snapshots, child_env, tree_fingerprint
 from .lock import RepoLock, allocate_run, file_lock
 from .models import Baseline, Blocked, Reason as R
@@ -46,10 +46,10 @@ def new_task(title):
                 skipped=False, evidence=[])
 
 
-def read_state(root, rid):
+def read_state(home, rid):
     if not re.fullmatch(r"[0-9]{8}-[0-9]{3,}", rid):
         raise ValueError("运行编号不合法")
-    folder = checked_path(root, f"runs/{rid}")
+    folder = checked_path(resolve_home(home), f"runs/{rid}")
     state = json.loads(checked_path(folder, "state.json").read_bytes())
     if state["state_version"] != 1 or state["run_id"] != rid:
         raise ValueError("运行身份或状态版本不符")
@@ -63,7 +63,7 @@ def engine_version(root):
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], env=child_env())
     files = subprocess.check_output([*git, "status", "--porcelain=v1", "-z",
                                      "--no-renames", "-uall"], env=child_env())
-    return head.decode().strip(), any(p and not p[3:].startswith(b"data/") for p in files.split(b"\0"))
+    return head.decode().strip(), any(files.split(b"\0"))
 
 
 def run_test(argv, workspace, timeout, log):
@@ -87,8 +87,10 @@ def run_test(argv, workspace, timeout, log):
 
 
 class Engine:
-    def __init__(self, root=ENGINE_ROOT, factory=None, on_progress=None):
-        self.root = root.resolve()
+    def __init__(self, root: Path = ENGINE_ROOT, factory=None, on_progress=None,
+                 home: Path | None = None):
+        self.root = Path(root).resolve()
+        self.home = resolve_home(home)
         self.factory = factory
         self.on_progress = on_progress
 
@@ -100,13 +102,13 @@ class Engine:
         report.save_state(self.folder, self.s)
 
     def init(self, path, allow_dirty=False):
-        load_config(self.root)
-        project, plan = validate_tasks(path, self.root)
+        load_config(self.root, self.home)
+        project, plan = validate_tasks(path, self.root, self.home)
         payload = path.read_bytes()
         if parse_tasks(json.loads(payload), project) != plan:
             raise ValueError("校验期间任务单发生变化")
         repo = Repository(project.workspace)
-        self.folder = allocate_run(self.root)
+        self.folder = allocate_run(self.home)
         with file_lock(self.folder / "run.lock"):
             lock = RepoLock(repo.common_dir, self.folder, repo.root)
             lock.acquire()
@@ -114,7 +116,7 @@ class Engine:
                 if not allow_dirty:
                     repo.check_clean(plan.design_doc)
                 baseline = repo.baseline()
-                if path.read_bytes() != payload or load_project(plan.project, self.root) != project:
+                if path.read_bytes() != payload or load_project(plan.project, self.root, self.home) != project:
                     raise ValueError("获取占用锁期间输入已发生变化")
                 (self.folder / "tasks.json").write_bytes(payload)
                 if plan.design_doc:
@@ -153,8 +155,8 @@ class Engine:
             rid = os.fsdecode(ref.split(b"/")[2])
             if rid == self.folder.name or not re.fullmatch(r"[0-9]{8}-[0-9]{3,}", rid):
                 continue
-            if (self.root / "runs" / rid / "state.json").is_file():
-                old = read_state(self.root, rid)
+            if (self.home / "runs" / rid / "state.json").is_file():
+                old = read_state(self.home, rid)
                 if old["status"] in TERMINAL and old["git_common_dir"] == str(repo.common_dir):
                     repo.git("update-ref", "-d", os.fsdecode(ref), sha.decode())
 
@@ -176,7 +178,7 @@ class Engine:
 
     def _attach(self):
         s = self.s
-        project = load_project(s["project"], self.root)
+        project = load_project(s["project"], self.root, self.home)
         if str(project.workspace) != s["workspace"]:
             raise ValueError("注册的工作区已变化")
         self.repo = Repository(project.workspace)
@@ -198,11 +200,11 @@ class Engine:
 
     def execute(self, rid, action="run", *, from_step=None, reason=None, runner=None, model=None,
                 allow_scope_override=False, to_start=False, rollback=False, profile=None):
-        self.folder = checked_path(self.root, f"runs/{rid}")
+        self.folder = checked_path(self.home, f"runs/{rid}")
         if not re.fullmatch(r"[0-9]{8}-[0-9]{3,}", rid):
             raise ValueError("运行编号不合法")
         with file_lock(self.folder / "run.lock"):
-            s = self.s = read_state(self.root, rid)
+            s = self.s = read_state(self.home, rid)
             if profile is not None and (action != "run" or s["status"] != "READY" or
                                         s["current_task_index"] or s["tasks"][s["task_order"][0]]["seq"]
                                         or runner is not None or model is not None or from_step):
@@ -218,7 +220,7 @@ class Engine:
             if s.get("closing"):
                 # 已追加历史时只补收尾。写入之前中断则先复查 I11。
                 if s["closing"] == "DONE" and not report.history_contains(
-                        self.root, report.record(s, "DONE")):
+                        self.home, report.record(s, "DONE")):
                     self._attach()
                     s.pop("closing")
                     s["ended_at"] = None
@@ -242,7 +244,7 @@ class Engine:
                 self._attach()
                 if action == "rollback" or (action == "abort" and rollback):
                     return self._rollback(to_start or rollback, action == "abort")
-                self.config = load_config(self.root)
+                self.config = load_config(self.root, self.home)
                 if profile is not None:
                     pair = self.config.get("profiles", {}).get(profile)
                     if not pair:
@@ -283,14 +285,17 @@ class Engine:
                 self._event("GATE", exc.reason, result="PAUSED")
                 return self._pause(exc.reason, exc.detail)
 
-    def _event(self, step, failure=R.NONE, **details):
-        target = self.s["final"] if self.step == "FINAL" else self.task
-        e = dict(seq=target["seq"], step=step, round=target.get("round"), started_at=now(),
+    def _record(self, bucket, step, failure=R.NONE, /, **details):
+        e = dict(seq=bucket["seq"], step=step, round=bucket.get("round"), started_at=now(),
                  result="OK", failure_class=failure, duration_sec=0, runner=None, prompt_sha=None,
                  requested_model=None, actual_model=None, verdict=None, override_reason=None)
         e.update(details)
-        target["history"].append(e)
+        bucket["history"].append(e)
         return e
+
+    def _event(self, step, failure=R.NONE, **details):
+        bucket = self.s["final"] if self.step == "FINAL" else self.task
+        return self._record(bucket, step, failure, **details)
 
     def _pause(self, reason, detail):
         self.s.update(status="PAUSED", pause_reason=reason, pause_detail=detail)
@@ -618,37 +623,112 @@ class Engine:
                        duration_sec=event["duration_sec"])
             return self._done(current, summary)
         if decision == "REJECT":
+            self.snap.pin(self.key + "_rejected", tree)
+            t.update(last_rejected_tree=tree, last_rejected_seq=event["seq"])
             self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                        model=event["requested_model"], status="REJECT",
-                       duration_sec=event["duration_sec"])
+                       duration_sec=event["duration_sec"], summary=summary)
             return self._retry(event, R.REVIEW_REJECTED)
         why = R.REVIEW_BLOCKED if decision == "BLOCKED" else R.PARSE_FAILED
         event["failure_class"] = why
         self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                    model=event["requested_model"], status=decision or "PARSE_FAILED",
-                   duration_sec=event["duration_sec"])
+                   duration_sec=event["duration_sec"],
+                   summary=summary if decision == "BLOCKED" else None)
         if (decision == "BLOCKED" and self.config["runners"][event["runner"]]["type"] == "subprocess"
                 and t.get("retry_evidence_tree") != tree
                 and path.read_text(encoding="utf-8", errors="replace").rstrip().splitlines()[-3:-2]
                 == ["EVIDENCE: REGRESSION"]):
-            paths = self.specs[self.key].get("regression_tests") or [
+            spec_paths = self.specs[self.key].get("regression_tests")
+            paths = spec_paths or [
                 p for p, flag in self.snap.changes(t["tree_pre"], tree).items()
                 if flag in ("A", "M") and p.startswith("tests/") and Path(p).name.startswith("test_")
                 and p.endswith(".py")]
             if paths:
+                if spec_paths:
+                    base_tree, base_kind, base_review_seq = t["tree_pre"], "task_start", None
+                else:
+                    try:
+                        base_tree, base_kind, base_review_seq = self._select_control_baseline(tree, paths)
+                    except ValueError as exc:
+                        self._emit("note", text=f"跳过自动补测：{exc}，已保留当前测试凭证")
+                        return self._pause(why, f"{summary or '缺少回归对照'}（{exc}）")
+                if not base_tree:
+                    self._emit("note", text="跳过自动补测：无可对照的旧实现基准，已保留当前测试凭证")
+                    return self._pause(why, f"{summary or '缺少回归对照'}（无可对照旧实现基准，未自动补测）")
                 event["evidence_retry"] = paths
-                t.update(retry_evidence_tree=tree, retry_tests=paths)
+                t.update(retry_evidence_tree=tree, retry_tests=paths,
+                         retry_base_tree=base_tree, retry_base_kind=base_kind,
+                         retry_base_review_seq=base_review_seq)
+                base_note = (f"上次驳回快照 #{base_review_seq}" if base_kind == "previous_reject"
+                             else "任务起点快照")
+                self._emit("note", text=f"自动补测：审查请求回归对照证据（基准：{base_note}）")
                 return self._run("TEST")
         self._pause(why, summary or "没有有效的终止裁决")
 
-    def _control(self, event, test, prefix, tree, paths):
+    def _impl_changes(self, before, after, test_paths):
+        """启发式筛出实现层变更：排除测试目录、显式对照测试及生成文件。"""
+        excluded = set(test_paths)
+        generated = self.cfg["generated_files"]
+        return {
+            p: flag for p, flag in self.snap.changes(before, after).items()
+            if p not in excluded and not p.startswith("tests/")
+            and not any(matches(rule, p) for rule in generated)
+        }
+
+    def _find_last_rejected(self):
         t = self.task
+        if t.get("last_rejected_tree"):
+            return t["last_rejected_tree"], t.get("last_rejected_seq")
+        # 兼容旧运行状态：仅在最近一次回滚之后的当前任务周期内查找驳回快照。
+        for event in reversed(t["history"]):
+            if event["step"] == "ROLLBACK":
+                break
+            if event["step"] == "REVIEW" and event.get("verdict") == "REJECT" and event.get("tree"):
+                return event["tree"], event.get("seq")
+        return None, None
+
+    def _select_control_baseline(self, tree, paths):
+        t = self.task
+        start_impl = self._impl_changes(t["tree_pre"], tree, paths)
+        if any(flag != "A" for flag in start_impl.values()):
+            return t["tree_pre"], "task_start", None
+        prev_tree, prev_seq = self._find_last_rejected()
+        if not prev_tree:
+            return None, None, None
+        if not self.snap.tree_exists(prev_tree):
+            raise ValueError(f"上一轮驳回快照已不存在：{prev_tree}")
+        if self._impl_changes(prev_tree, tree, paths):
+            return prev_tree, "previous_reject", prev_seq
+        return None, None, None
+
+    def _control(self, event, test, prefix, tree, paths, base_tree,
+                 base_kind="task_start", base_review_seq=None):
+        t = self.task
+        # 测试文件归属仍按任务起点校验，避免首轮新增测试、次轮仅改实现时误判。
         changed = self.snap.changes(t["tree_pre"], tree)
         if any(changed.get(p) not in ("A", "M") for p in paths):
             raise ValueError("对照要求指定的测试文件均为本任务新增或修改")
+        if not self.snap.tree_exists(base_tree):
+            raise ValueError(f"对照基准快照已不存在：{base_tree}")
         log = prefix + "_control.log"
+        # 按实际对照基准与候选版本的差异对称同步整个 tests/（含新增、修改、删除、改名及恢复原状），
+        # 保证对照副本的测试与夹具环境与候选版本完全一致，实现层仍保持 base_tree。
+        sync_paths = list(paths)
+        seen_sync = set(sync_paths)
+        remove = []
+        for p, flag in sorted(self.snap.changes(base_tree, tree).items()):
+            if not p.startswith("tests/"):
+                continue
+            if flag == "D":
+                remove.append(p)
+            elif p not in seen_sync:
+                sync_paths.append(p)
+                seen_sync.add(p)
         with TemporaryDirectory(prefix="wb-control-") as tmp:
-            workspace, control_tree = self.snap.regression_copy(t["tree_pre"], tree, paths, Path(tmp))
+            workspace, control_tree = self.snap.regression_copy(
+                base_tree, tree, sync_paths, Path(tmp), remove=remove,
+            )
             self._begin(event)
             self._emit("step_start", step="CONTROL", round=t["round"], suite="regression")
             try:
@@ -660,9 +740,13 @@ class Engine:
                 return False
             self.s["in_flight"] = None
             event["duration_sec"] += duration
-            test["control"] = dict(base=t["tree_pre"], tree=control_tree, files=paths,
+            test["control"] = dict(base=base_tree, base_kind=base_kind,
+                                   base_review_seq=base_review_seq, tree=control_tree,
+                                   files=paths, synced_files=sync_paths, removed_files=remove,
                                    candidate=tree, code=code, duration_sec=duration, log=log)
         if self._tree() != tree:
+            self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
+                       status="MUTATED", duration_sec=duration)
             raise Blocked(R.TEST_MUTATED, "对照测试期间工作区变化，须重新测试")
         output = (self.folder / log).read_text(encoding="utf-8", errors="replace")
         # 超时、加载失败和混杂的环境错误不能作为回归证据。
@@ -670,7 +754,12 @@ class Engine:
         assertion = re.search(r"^AssertionError(?::.*)?$", output, re.M)
         if code != 1 or not (failed or (assertion and "Traceback (most recent call last)" in output
                                          and not re.search(r"^ERROR: |^FAILED \(", output, re.M))):
+            outcome = "TIMEOUT" if code == "timeout" else ("NOT_REPRODUCED" if code == 0 else "INCONCLUSIVE")
+            test["control"]["outcome"] = outcome
+            self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
+                       status=outcome, duration_sec=duration)
             raise ValueError(f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}")
+        test["control"]["outcome"] = "OK"
         event["result"] = "OK"
         self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
                    status="OK", duration_sec=duration)
@@ -744,12 +833,34 @@ class Engine:
                 return self._final_failed(current, "最终确认时工作区已变化")
             target["tree"] = current
             return self._finish("DONE")
-        paths = self.specs[self.key].get("regression_tests")
-        if target.get("retry_evidence_tree") == before:
+        spec_paths = self.specs[self.key].get("regression_tests")
+        paths = spec_paths
+        base_tree, base_kind, base_review_seq = target["tree_pre"], "task_start", None
+        if not spec_paths and target.get("retry_evidence_tree") == before:
             paths = target["retry_tests"]
+            if target.get("retry_base_tree"):
+                base_tree = target["retry_base_tree"]
+                base_kind = target.get("retry_base_kind") or "task_start"
+                base_review_seq = target.get("retry_base_review_seq")
+            else:
+                try:
+                    base_tree, base_kind, base_review_seq = self._select_control_baseline(before, paths)
+                except ValueError as exc:
+                    event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
+                    return self._pause(R.REVIEW_BLOCKED, f"回归对照未通过：{exc}")
+                if not base_tree:
+                    event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
+                    return self._pause(R.REVIEW_BLOCKED, "回归对照未通过：无可对照的旧实现基准")
+                target.update(retry_base_tree=base_tree, retry_base_kind=base_kind,
+                              retry_base_review_seq=base_review_seq)
+                self.save()
+                base_note = (f"上次驳回快照 #{base_review_seq}" if base_kind == "previous_reject"
+                             else "任务起点快照")
+                self._emit("note", text=f"恢复补测基准：{base_note}")
         if paths:
             try:
-                if not self._control(event, test, prefix, before, paths):
+                if not self._control(event, test, prefix, before, paths,
+                                     base_tree, base_kind, base_review_seq):
                     return
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
@@ -817,6 +928,7 @@ class Engine:
                 s.update(backup_seq=seq, last_backup=self.snap.prefix + f"backup_{seq}")
         s.pop("recovery")
         s.update(manual_pending=None, post=None)
+        recorded = None if self.step == "FINAL" else self.key
         self._event("ROLLBACK", R.ROLLED_BACK, target=target)
         if abort:
             return self._finish("ABORTED")
@@ -830,6 +942,9 @@ class Engine:
             s["current_step"] = "IMPLEMENT"
         for key in reset:
             old = s["tasks"][key]
+            # 整次回滚时，其他已执行任务也写入回滚边界，避免重启后误复用旧周期的驳回快照。
+            if key != recorded and old["history"]:
+                self._record(old, "ROLLBACK", R.ROLLED_BACK, target=target)
             s["tasks"][key] = dict(new_task(old["title"]), history=old["history"],
                                    seq=old["seq"], scope_extra=old["scope_extra"])
         return self._pause(R.ROLLED_BACK, target)
@@ -840,7 +955,7 @@ class Engine:
             s.update(closing=target, ended_at=now(), in_flight=None, manual_pending=None)
             self.save()
         report.atomic_write(self.folder / "summary.md", report.summary(s, target))
-        report.append_once(self.root, report.record(s, target))
+        report.append_once(self.home, report.record(s, target))
         s.update(status=target, pause_reason="none", pause_detail="")
         s.pop("closing")
         self.save()

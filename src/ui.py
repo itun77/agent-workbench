@@ -28,6 +28,22 @@ ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 BRAILLE_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ASCII_FRAMES = ("|", "/", "-", "\\")
 STATUS_ICONS = ("✓", "✗", "!", ">")
+SUBLINE_INDENT = " " * 11
+
+
+def format_duration(sec):
+    """格式化步骤耗时：10 秒内保留 1 位小数，60 秒起转为分秒/时分秒。"""
+    sec = max(0.0, float(sec))
+    if sec < 9.95:
+        return f"{sec:.1f}s"
+    total = round(sec)
+    if total < 60:
+        return f"{total}s"
+    minutes, seconds = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m{seconds:02d}s"
 
 
 def _spinner_frames(env=None):
@@ -129,7 +145,7 @@ def status_style(status):
     if (status in ("REJECT", "MUTATED", "PARSE_FAILED")
             or status == "FAIL" or status.startswith("FAIL ")):
         return "✗", RED
-    if (status in ("PAUSED", "BLOCKED", "NO_CHANGES")
+    if (status in ("PAUSED", "BLOCKED", "NO_CHANGES", "INCONCLUSIVE", "NOT_REPRODUCED", "TIMEOUT")
             or status.startswith("PAUSED ")):
         return "!", YELLOW
     if status == "WAITING_MANUAL":
@@ -145,6 +161,7 @@ class Progress:
         self.stream = stream
         self.clock = clock or (lambda: datetime.now().strftime("%H:%M:%S"))
         self.open = False
+        self.has_output = False
         self._interactive_override = interactive
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._interval = interval
@@ -181,6 +198,7 @@ class Progress:
         return shutil.get_terminal_size(fallback=(80, 24)).columns
 
     def _write_raw(self, stream, text):
+        self.has_output = True
         stream.write(text)
         stream.flush()
 
@@ -188,7 +206,7 @@ class Progress:
         self._write_raw(self._stream(), text)
 
     def _fmt_sec(self, sec):
-        return f"{sec:.1f}s" if sec < 10 else f"{round(sec)}s"
+        return format_duration(sec)
 
     def _fmt_elapsed(self, sec):
         total = max(0, int(sec))
@@ -199,6 +217,17 @@ class Progress:
             return f"{minutes}m{seconds:02d}s"
         hours, minutes = divmod(minutes, 60)
         return f"{hours}h{minutes:02d}m{seconds:02d}s"
+
+    def _write_subline(self, stream, text, interactive):
+        clean = " ".join(str(text).split())
+        if not clean:
+            return
+        if interactive:
+            budget = max(self._columns() - len(SUBLINE_INDENT) - 1, 10)
+            shown = truncate_plain(clean, budget)
+            self._write_raw(stream, f"{SUBLINE_INDENT}{DIM}{shown}{RESET}\n")
+        else:
+            self._write_raw(stream, f"{SUBLINE_INDENT}{clean}\n")
 
     def _step_label(self, e):
         step = e["step"]
@@ -351,9 +380,11 @@ class Progress:
             status = e["status"]
             sec = e.get("duration_sec")
             label = self._step_label(e)
+            summary = e.get("summary")
             with self._lock:
                 if self.open:
-                    if self._active_interactive:
+                    use_interactive = self._active_interactive
+                    if use_interactive:
                         line = self._format_final_step(self._active_ts, self._active_label, status, sec)
                         self._write_raw(stream, f"\r{line}{CLEAR_LINE_TAIL}\n")
                     else:
@@ -365,13 +396,20 @@ class Progress:
                     self._active_label = ""
                     self._active_interactive = False
                 else:
-                    if interactive:
+                    use_interactive = interactive
+                    if use_interactive:
                         line = self._format_final_step(ts, label, status, sec)
                         self._write_raw(stream, f"{line}\n")
                     else:
                         tail = status if (status == "WAITING_MANUAL" and not sec) else (
                             f"{status} ({self._fmt_sec(sec)})" if sec is not None else status)
                         self._write_raw(stream, f"{ts}   {label} ... {tail}\n")
+                if summary:
+                    self._write_subline(stream, summary, use_interactive)
+        elif kind == "note":
+            self.close()
+            with self._lock:
+                self._write_subline(stream, e.get("text", ""), interactive)
         elif kind == "paused":
             self._stop_spinner()
             with self._lock:

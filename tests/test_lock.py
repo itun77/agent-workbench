@@ -13,6 +13,8 @@ else:
 
 
 class Locks(GitFixture):
+    day = "20260101"
+
     def child(self, script, *args):
         return subprocess.run([sys.executable, "-B", "-c", script, *args],
                               cwd=Path(__file__).resolve().parents[1],
@@ -89,6 +91,14 @@ with file_lock(run / 'run.lock'):
     def test_global_ids_skip_history_and_existing_directories(self):
         data = self.base / "data"
         data.mkdir()
-        (data / "history.jsonl").write_text('{"run_id":"20261216-002"}\n')
-        self.assertEqual(allocate_run(self.base, "20261216").name, "20261216-003")
-        self.assertEqual(allocate_run(self.base, "20261216").name, "20261216-004")
+        (data / "history.jsonl").write_text(json.dumps({"run_id": f"{self.day}-002"}) + "\n")
+        self.assertEqual(allocate_run(self.base, self.day).name, f"{self.day}-003")
+        self.assertEqual(allocate_run(self.base, self.day).name, f"{self.day}-004")
+
+    def test_allocate_run_creates_missing_home_directory(self):
+        fresh = self.base / "new_user" / "home"
+        self.assertFalse(fresh.exists())
+        folder = allocate_run(fresh, self.day)
+        self.assertEqual(folder, fresh / "runs" / f"{self.day}-001")
+        self.assertTrue(folder.is_dir())
+        self.assertTrue((fresh / "runs/history.lock").exists())

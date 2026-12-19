@@ -160,9 +160,15 @@ class Snapshots:
             raise Blocked(Reason.LARGE, str(sorted(large)))
 
     def pin(self, label, tree):
-        if not re.fullmatch(r"start|tested|[TR][1-9][0-9]*_done|backup_[1-9][0-9]*", label):
+        if not re.fullmatch(r"start|tested|[TR][1-9][0-9]*_(?:done|rejected)|backup_[1-9][0-9]*", label):
             raise ValueError("快照标签不合法")
         self._git("update-ref", self.prefix + label, _tree(tree))
+
+    def tree_exists(self, tree):
+        try:
+            return self._git("cat-file", "-t", _tree(tree)).strip() == b"tree"
+        except (ValueError, subprocess.CalledProcessError):
+            return False
 
     def snapshot(self, label=None):
         self._check_sizes()
@@ -214,13 +220,16 @@ class Snapshots:
                 raise ValueError(f"{label}不允许链接或敏感文件 {path}")
         self.repo.git("checkout-index", "--all", "--prefix=" + workspace.as_posix() + "/", index=index)
 
-    def regression_copy(self, start, candidate, tests, temp):
+    def regression_copy(self, start, candidate, tests, temp, remove=()):
         """在独立索引合成起点代码和新版测试，仅往临时目录写文件。"""
         index = temp / "control.index"
         workspace = temp / "control"
         workspace.mkdir()
         self.repo.git("read-tree", _tree(start), index=index)
-        self.repo.git("restore", "--staged", "--source=" + _tree(candidate), "--", *tests, index=index)
+        if remove:
+            self.repo.git("rm", "--cached", "--ignore-unmatch", "--", *remove, index=index)
+        if tests:
+            self.repo.git("restore", "--staged", "--source=" + _tree(candidate), "--", *tests, index=index)
         tree = self.repo.git("write-tree", index=index).decode().strip()
         self._export_index(index, workspace, "对照副本")
         return workspace, tree

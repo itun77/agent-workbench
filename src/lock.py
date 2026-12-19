@@ -7,6 +7,8 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .config import resolve_home
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -46,9 +48,10 @@ def file_lock(path: Path):
 
 
 @contextmanager
-def history_lock(engine: Path):
-    runs = engine / "runs"
-    runs.mkdir(exist_ok=True)
+def history_lock(home: Path | None = None):
+    data_home = resolve_home(home)
+    runs = data_home / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
     # 不同项目可以同时完成，只有编号分配和历史刷盘需要短暂串行。
     with ExitStack() as stack:
         deadline = time.monotonic() + 5
@@ -60,15 +63,16 @@ def history_lock(engine: Path):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.025)
-        yield engine / "data/history.jsonl"
+        yield data_home / "data/history.jsonl"
 
 
-def allocate_run(engine: Path, day: str | None = None) -> Path:
+def allocate_run(home: Path | None = None, day: str | None = None) -> Path:
     day = day or datetime.now().strftime("%Y%m%d")
     if not re.fullmatch("[0-9]{8}", day):
         raise ValueError("无效的运行日期")
-    runs = engine / "runs"
-    with history_lock(engine) as history:
+    data_home = resolve_home(home)
+    runs = data_home / "runs"
+    with history_lock(data_home) as history:
         ids = {p.name for p in runs.iterdir()}
         if history.exists():
             with history.open(encoding="utf-8") as f:
@@ -133,7 +137,7 @@ class RepoLock:
     def status(self) -> str:
         owner = self.owner()
         if owner["engine"] != str(self.engine):
-            raise Busy(f"其他引擎实例 {owner['engine']}")
+            raise Busy(f"其他数据目录 {owner['engine']}")
         folder = self.engine / "runs" / owner["run_id"]
         state = folder / "state.json"
         if not folder.is_dir() or folder.resolve() != folder:

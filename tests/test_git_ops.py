@@ -17,7 +17,7 @@ class GitFixture(unittest.TestCase):
         self.base = Path(tmp.name).resolve()
         self.root = self.base / "临时 project"
         self.root.mkdir()
-        self.run = self.base / "runs" / "20261216-001"
+        self.run = self.base / "runs" / "20260101-001"
         self.run.mkdir(parents=True)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         clean.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -60,7 +60,7 @@ class SnapshotTests(GitFixture):
         self.put("a.txt", "dirty\n")
         self.put("before.txt", "untracked")
         start = self.snapshots()
-        self.assertEqual(self.git("cat-file", "-t", "refs/wb/20261216-001/start"), b"tree")
+        self.assertEqual(self.git("cat-file", "-t", f"refs/wb/{self.run.name}/start"), b"tree")
         self.put("a.txt", "first\n")
         first = self.snap.snapshot("T1_done")
         (self.root / "中文.txt").rename(self.root / "rename.txt")
@@ -76,13 +76,13 @@ class SnapshotTests(GitFixture):
         self.snap.rollback(first, self.baseline)
         self.assertEqual((self.root / "a.txt").read_bytes(), b"first\n")
         self.assertFalse((self.root / "nested").exists())
-        self.assertEqual(self.git("rev-parse", "refs/wb/20261216-001/backup_1").decode(), second)
+        self.assertEqual(self.git("rev-parse", f"refs/wb/{self.run.name}/backup_1").decode(), second)
         self.snap.rollback(start, self.baseline)
         self.assertEqual(self.snap.snapshot(), start)
         self.assertEqual(self.repo.baseline(), self.baseline)
         self.assertEqual(self.git("show", ":a.txt"), b"staged")
         self.assertEqual((self.root / "a.txt").read_bytes(), b"dirty\n")
-        self.assertEqual(self.git("rev-parse", "refs/wb/20261216-001/backup_2").decode(), first)
+        self.assertEqual(self.git("rev-parse", f"refs/wb/{self.run.name}/backup_2").decode(), first)
 
     def test_autocrlf_and_literal_paths(self):
         self.git("config", "core.autocrlf", "true")
@@ -107,7 +107,7 @@ class SnapshotTests(GitFixture):
             self.snap.rollback(start, self.baseline)
         self.assertEqual(keep.read_bytes(), b"ignored")
         self.assertEqual(current.read_bytes(), b"untouched")
-        self.assertEqual(self.git("cat-file", "-t", "refs/wb/20261216-001/backup_1"), b"tree")
+        self.assertEqual(self.git("cat-file", "-t", f"refs/wb/{self.run.name}/backup_1"), b"tree")
 
     def test_parent_file_conflict(self):
         self.put("dir/item", "old")
@@ -133,7 +133,7 @@ class SnapshotTests(GitFixture):
             with self.assertRaisesRegex(Blocked, "rollback_incomplete"):
                 self.snap.rollback(start, self.baseline)
         self.snap.rollback(start, self.baseline)
-        self.assertEqual(self.git("rev-parse", "refs/wb/20261216-001/backup_1").decode(), before)
+        self.assertEqual(self.git("rev-parse", f"refs/wb/{self.run.name}/backup_1").decode(), before)
 
     def test_big_files_across_snapshots(self):
         self.snapshots()
@@ -257,3 +257,28 @@ class SnapshotTests(GitFixture):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "敏感文件"):
                 self.snap.review_copy(bad_tree, Path(tmp))
+
+    def test_rejected_pin_and_tree_exists(self):
+        tree = self.snapshots()
+        self.snap.pin("T1_rejected", tree)
+        self.assertTrue(self.snap.tree_exists(tree))
+        self.assertFalse(self.snap.tree_exists("0" * 40))
+        self.assertFalse(self.snap.tree_exists("not-a-tree"))
+        refs = self.repo.git("for-each-ref", "--format=%(refname)", "refs/wb/").decode()
+        self.assertIn(f"refs/wb/{self.run.name}/T1_rejected", refs)
+
+    def test_regression_copy_removes_deleted_tests(self):
+        self.put("app.py", "V = 0\n")
+        self.put("tests/test_old.py", "assert True\n")
+        start = self.snapshots()
+        (self.root / "tests/test_old.py").unlink()
+        self.put("app.py", "V = 1\n")
+        self.put("tests/test_app.py", "assert True\n")
+        candidate = self.snap.snapshot()
+        with tempfile.TemporaryDirectory() as tmp:
+            copy, _ = self.snap.regression_copy(
+                start, candidate, ["tests/test_app.py"], Path(tmp), remove=["tests/test_old.py"],
+            )
+            self.assertEqual((copy / "app.py").read_text(), "V = 0\n")
+            self.assertFalse((copy / "tests/test_old.py").exists())
+            self.assertTrue((copy / "tests/test_app.py").is_file())

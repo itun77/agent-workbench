@@ -85,8 +85,13 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
                 sections.append(trace)
         for suite in task["evidence"]:
             if control := suite.get("control"):
-                sections.extend(["回归对照（相同命令，新版测试叠加在起点代码上；独立重放，不证明实施时序）",
-                                 json.dumps(control, ensure_ascii=False), tail(folder / control["log"])])
+                if control.get("base_kind") == "previous_reject":
+                    seq = control.get("base_review_seq")
+                    base_desc = f"上一轮驳回快照（审查记录 #{seq}）" if seq is not None else "上一轮驳回快照"
+                    header = f"回归对照（相同命令，新版测试叠加在{base_desc}上；独立重放，不证明实施时序）"
+                else:
+                    header = "回归对照（相同命令，新版测试叠加在起点代码上；独立重放，不证明实施时序）"
+                sections.extend([header, json.dumps(control, ensure_ascii=False), tail(folder / control["log"])])
             sections.extend([f"测试 {suite['argv']} 退出码 {suite['code']}", tail(folder / suite["log"])])
     elif task.get("failed_log"):
         sections.extend(["上次失败日志", tail(folder / task["failed_log"])])

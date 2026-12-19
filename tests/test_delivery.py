@@ -26,7 +26,7 @@ class DeliveryTests(unittest.TestCase):
         fixture.init()
 
         def resume():
-            return Engine(fixture.engine, make_runner).execute(fixture.rid)
+            return Engine(fixture.engine, make_runner, home=fixture.home).execute(fixture.rid)
 
         s = resume()
         self.assertEqual(s["status"], "WAITING_MANUAL")
@@ -42,14 +42,14 @@ class DeliveryTests(unittest.TestCase):
         path.write_text(test_engine.PASS, encoding="utf8")
         self.assertEqual(resume()["status"], "DONE")
         shutil.rmtree(fixture.folder)
-        stats = report.statistics(fixture.engine, "demo")[0]
+        stats = report.statistics(fixture.home, "demo")[0]
         self.assertEqual(stats["runs"], 1)
         self.assertEqual(stats["implementation"][0]["first_pass_rate"], 1)
         self.assertEqual(stats["reviews"][0]["decisions"], 1)
 
     def test_stats_multiple_models_and_override(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "home"
             def attempt(seq, step, model, **info):
                 return dict(seq=seq, step=step, runner="sample", requested_model=model,
                             prompt_sha="abc", **info)
@@ -60,11 +60,11 @@ class DeliveryTests(unittest.TestCase):
                 attempt(4, "TEST", "", result="OK", round=2),
                 attempt(5, "REVIEW", "C", verdict="REJECT", round=2),
                 attempt(5, "APPROVE", "", related_review_seq=5, override_reason="verified")]
-            row = dict(run_id="20261210-001",project="demo",status="DONE",
-                       tasks={"T1": dict(status="DONE",round=2,skipped=False,history=events)})
+            row = dict(run_id="20260101-001", project="demo", status="DONE",
+                       tasks={"T1": dict(status="DONE", round=2, skipped=False, history=events)})
             report.append_once(root, row)
             report.append_once(root, row)
-            report.append_once(root, dict(row, project="other", run_id="20261210-002"))
+            report.append_once(root, dict(row, project="other", run_id="20260101-002"))
             data = report.statistics(root, "demo")[0]
             self.assertEqual(data["runs"], 1)
             self.assertEqual(data["average_rounds"], 2)
@@ -103,16 +103,16 @@ else:
                         'model_args=[]\ncmd=' + cmd + '\n[runners.local.step_args]\n'
                         'implement=["IMPLEMENT"]\nreview=["REVIEW"]\n', encoding="utf-8")
         fixture.init()
-        s = Engine(fixture.engine, make_runner).execute(fixture.rid)
+        s = Engine(fixture.engine, make_runner, home=fixture.home).execute(fixture.rid)
         self.assertEqual(s["status"], "DONE")
-        self.assertEqual(s["final"]["tree"], s["tasks"]["T9"]["done_tree"])
+        self.assertEqual(s["final"]["tree"], s["tasks"]["T1"]["done_tree"])
         self.assertEqual((fixture.root / "a.txt").read_text(), "done")
         self.assertFalse(fixture.lock.exists())
 
 
     def test_two_projects_finish_while_history_is_busy(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "home"
             script = """
 import sys
 from pathlib import Path
@@ -125,7 +125,7 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
 """
             projects = ["demo", "other"]
             with history_lock(root):
-                writers = [subprocess.Popen([sys.executable, "-B", "-c", script, tmp, name],
+                writers = [subprocess.Popen([sys.executable, "-B", "-c", script, str(root), name],
                            cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE) for name in projects]
                 for proc in writers:
@@ -150,19 +150,19 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
             fixture.configure(test=check, final=check)
             fixture.fake.actions = [fixture.change(name), test_engine.PASS]
         a.init()
-        other = a.engine / "projects/second.toml"
+        other = a.home / "projects/second.toml"
         other.write_text(b.config.read_text(encoding="utf-8").replace('name = "demo"', 'name = "second"'),
                          encoding="utf-8")
         draft = json.loads(a.draft.read_bytes())
         b.draft.write_text(json.dumps(dict(draft, project="second")), encoding="utf-8")
-        second = Engine(a.engine, b.fake.factory)
+        second = Engine(a.engine, b.fake.factory, home=a.home)
         rid = second.init(b.draft)["run_id"]
         self.assertNotEqual(rid, a.rid)
         self.assertEqual(a.execute(model="custom")["status"], "DONE")
         self.assertEqual(second.execute(rid)["status"], "DONE")
         self.assertEqual(a.calls[0][2], "custom")
         self.assertEqual(b.calls[0][2], "")
-        self.assertEqual({row["project"] for row in report.statistics(a.engine)}, {"demo", "second"})
+        self.assertEqual({row["project"] for row in report.statistics(a.home)}, {"demo", "second"})
 
 
     def test_final_repair_after_rollback_and_pre_suite_drift(self):

@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .config import resolve_home
 from .lock import history_lock
 
 
@@ -45,8 +46,13 @@ def summary(s, status):
                          f"{e.get('verdict') or ''} {e.get('override_reason') or ''}")
             for test in e.get("tests", []):
                 if control := test.get("control"):
+                    if control.get("base_kind") == "previous_reject":
+                        seq = control.get("base_review_seq")
+                        base_text = f"上次驳回 #{seq} {control['base']}" if seq is not None else f"上次驳回 {control['base']}"
+                    else:
+                        base_text = f"起点 {control['base']}"
                     lines.append(f"  - 回归对照 {control['log']} 退出码 {control['code']}，"
-                                 f"起点 {control['base']}，对照 {control['tree']}")
+                                 f"{base_text}，对照 {control['tree']}")
                 lines.append(f"  - {test['log']} 退出码 {test['code']}，快照 {test['after']}")
     incomplete = [k for k in s["task_order"] if s["tasks"][k]["status"] != "DONE"]
     lines.extend(["", f"未完成任务 {', '.join(incomplete) or '无'}", f"最终验收快照 {s['final']['tree'] or '未通过'}",
@@ -77,14 +83,14 @@ def _contains(path, row):
     return found
 
 
-def history_contains(root, row):
-    with history_lock(root) as path:
+def history_contains(home, row):
+    with history_lock(resolve_home(home)) as path:
         return _contains(path, row)
 
 
-def append_once(root, row):
-    with history_lock(root) as path:
-        path.parent.mkdir(exist_ok=True)
+def append_once(home, row):
+    with history_lock(resolve_home(home)) as path:
+        path.parent.mkdir(parents=True, exist_ok=True)
         if not _contains(path, row):
             with path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -190,8 +196,8 @@ def _summarize(rows):
     return result
 
 
-def statistics(root, project=None):
-    path = root / "data/history.jsonl"
+def statistics(home: Path | None = None, project=None):
+    path = resolve_home(home) / "data/history.jsonl"
     groups = {}
     if path.exists():
         with path.open(encoding="utf-8") as f:

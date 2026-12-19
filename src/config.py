@@ -7,7 +7,13 @@ from pathlib import Path, PureWindowsPath
 from .models import Plan, Project, Task
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_HOME = Path.home() / ".agent-workbench"
 SCHEMA = json.loads((ENGINE_ROOT / "schema/tasks.v1.schema.json").read_bytes())
+
+
+def resolve_home(home: Path | None = None) -> Path:
+    base = Path.home() / ".agent-workbench" if home is None else Path(home)
+    return base.resolve()
 
 
 def _require(ok, message):
@@ -108,9 +114,9 @@ def check_model(value):
              f"非法模型标识 {value!r}")
 
 
-def load_config(root: Path = ENGINE_ROOT):
-    cfg = _table(root / "config.toml")
-    local = root / "config.local.toml"
+def load_config(root: Path = ENGINE_ROOT, home: Path | None = None):
+    cfg = _table(Path(root) / "config.toml")
+    local = resolve_home(home) / "config.local.toml"
     try:
         info = local.lstat()
     except FileNotFoundError:
@@ -179,9 +185,10 @@ def load_config(root: Path = ENGINE_ROOT):
     return cfg
 
 
-def load_project(name: str, root: Path = ENGINE_ROOT) -> Project:
-    root = root.resolve()
-    data = _table(checked_path(root, f"projects/{_name(name)}.toml"))
+def load_project(name: str, root: Path = ENGINE_ROOT, home: Path | None = None) -> Project:
+    root = Path(root).resolve()
+    data_home = resolve_home(home)
+    data = _table(checked_path(data_home, f"projects/{_name(name)}.toml"))
     _require(set(data) == set(Project.__annotations__) and data["name"] == name, "项目配置字段或名称错误")
     _require(isinstance(data["workspace"], str), "工作区应为绝对路径")
     path = Path(data["workspace"])
@@ -189,6 +196,8 @@ def load_project(name: str, root: Path = ENGINE_ROOT) -> Project:
     workspace = path.resolve()
     _require(not workspace.is_relative_to(root) and not root.is_relative_to(workspace),
              "项目与引擎目录不能彼此嵌套")
+    _require(not workspace.is_relative_to(data_home) and not data_home.is_relative_to(workspace),
+             "项目与数据目录不能彼此嵌套")
     suites = data["test_suites"]
     _names(suites)
     final = _argv(data["final_suites"])
@@ -258,10 +267,10 @@ def parse_tasks(data: dict, project: Project) -> Plan:
                 data.get("design_doc"))
 
 
-def validate_tasks(path: Path, root: Path = ENGINE_ROOT) -> tuple[Project, Plan]:
+def validate_tasks(path: Path, root: Path = ENGINE_ROOT, home: Path | None = None) -> tuple[Project, Plan]:
     data = json.loads(path.read_text(encoding="utf-8"))
     _require(isinstance(data, dict), "任务单应为对象")
-    project = load_project(data.get("project"), root)
+    project = load_project(data.get("project"), root, home=home)
     plan = parse_tasks(data, project)
     if plan.design_doc:
         read_design(project.workspace, plan.design_doc)
