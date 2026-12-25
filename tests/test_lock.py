@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from src.git_ops import Repository
-from src.lock import Busy, RepoLock, allocate_run, file_lock
+from src.lock import Busy, RepoLock, allocate_run, file_lock, request_key_hash, request_lock
 
 if __package__:
     from .test_git_ops import GitFixture
@@ -102,3 +102,38 @@ with file_lock(run / 'run.lock'):
         self.assertEqual(folder, fresh / "runs" / f"{self.day}-001")
         self.assertTrue(folder.is_dir())
         self.assertTrue((fresh / "runs/history.lock").exists())
+
+    def test_request_lock_contention_case_sensitivity_and_no_history_deadlock(self):
+        # 相同 (project, request_id) 跨进程竞争返回 Busy；区分大小写与不同项目互不阻塞；
+        # 持有 request_lock 期间调用 allocate_run（内部取 history_lock）不得死锁。
+        self.assertNotEqual(request_key_hash("demo", "Req-1"), request_key_hash("demo", "req-1"))
+        self.assertNotEqual(request_key_hash("demo", "Req-1"), request_key_hash("other", "Req-1"))
+        code = """
+import sys
+from pathlib import Path
+from src.lock import Busy, request_lock
+home, project, req_id = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+try:
+    with request_lock(home, project, req_id) as binding:
+        print(binding.name)
+except Busy:
+    sys.exit(8)
+"""
+        with request_lock(self.base, "demo", "Req-1") as binding:
+            self.assertEqual(binding.parent, self.base / "requests")
+            self.assertEqual(binding.name, f"{request_key_hash('demo', 'Req-1')}.json")
+            # 同键跨进程立即竞争失败
+            same = self.child(code, self.base, "demo", "Req-1")
+            self.assertEqual(same.returncode, 8, same.stderr)
+            # 大小写不同与不同项目互不阻塞
+            lower = self.child(code, self.base, "demo", "req-1")
+            self.assertEqual(lower.returncode, 0, lower.stderr)
+            self.assertEqual(lower.stdout.strip(), f"{request_key_hash('demo', 'req-1')}.json")
+            other = self.child(code, self.base, "other", "Req-1")
+            self.assertEqual(other.returncode, 0, other.stderr)
+            # 持有 request_lock 时分配运行编号（取 history_lock）不发生嵌套死锁
+            allocated = allocate_run(self.base, self.day)
+            self.assertTrue(allocated.is_dir())
+        # 释放后同键可重新获取
+        after = self.child(code, self.base, "demo", "Req-1")
+        self.assertEqual(after.returncode, 0, after.stderr)

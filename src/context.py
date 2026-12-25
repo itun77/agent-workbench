@@ -11,6 +11,103 @@ def tail(path):
         return f.read().decode("utf-8", errors="replace")
 
 
+_TEST_FAILURE_RE = re.compile(rb"(?m)^(?:FAIL:|={3,}[ \t]*FAILURES[ \t]*={3,})")
+_TRACE_FAILURE_RE = re.compile(rb"(?m)^(?:Traceback \(most recent call last\):|AssertionError\b)")
+_LOG_ERROR_RE = re.compile(rb"(?m)^ERROR:")
+_FAILURE_OMITTED = "\n...[省略中间输出]...\n".encode("utf-8")
+_FAILURE_TAIL_BYTES = 4096
+
+
+def _slice_utf8_prefix(data: bytes, start: int, budget: int) -> bytes:
+    """从字符边界 start 起向后截取不超过 budget 字节的合法 UTF-8，右边界向内收。"""
+    if budget <= 0 or start >= len(data):
+        return b""
+    end = min(len(data), start + budget)
+    if end < len(data):
+        while end > start and (data[end] & 0xC0) == 0x80:
+            end -= 1
+    return data[start:end]
+
+
+def _slice_utf8_suffix(data: bytes, budget: int) -> bytes:
+    """从末尾向前截取不超过 budget 字节的合法 UTF-8，左边界向内收。"""
+    if budget <= 0 or not data:
+        return b""
+    start = max(0, len(data) - budget)
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:]
+
+
+def _failure_excerpt(path, limit: int = 20480) -> str:
+    """在字节预算内保留连续 UTF-8 原文：未超限原样返回，超限按标记优先级定位并保留真实末尾。"""
+    # 先统一解码替换异常字节，保证后续按 UTF-8 字节边界切分既不切坏字符，也不因替换符突破预算
+    data = path.read_bytes().decode("utf-8", errors="replace").encode("utf-8")
+    if len(data) <= limit:
+        return data.decode("utf-8")
+    tail_window = _slice_utf8_suffix(data, limit)
+    tail_window_start = len(data) - len(tail_window)
+    # 先找明确的测试失败，避免早期已恢复的异常把真正的断言挤出窗口。
+    match = _TEST_FAILURE_RE.search(data) or _TRACE_FAILURE_RE.search(data) or _LOG_ERROR_RE.search(data)
+    if match is None or match.start() >= tail_window_start:
+        return tail_window.decode("utf-8")
+    start = match.start()
+    sep = _FAILURE_OMITTED
+    tail_budget = min(_FAILURE_TAIL_BYTES, max(0, (limit - len(sep)) // 2))
+    head_budget = limit - len(sep) - tail_budget
+    if head_budget <= 0:
+        return tail_window.decode("utf-8")
+    tail_bytes = _slice_utf8_suffix(data, tail_budget)
+    tail_start = len(data) - len(tail_bytes)
+    head_bytes = _slice_utf8_prefix(data, start, min(head_budget, max(0, tail_start - start)))
+    if start + len(head_bytes) >= tail_start:
+        return (head_bytes + tail_bytes).decode("utf-8")
+    return (head_bytes + sep + tail_bytes).decode("utf-8")
+
+
+def _active_failed_log(task):
+    """仅当最近一次测试确实失败时返回 failed_log，兼容旧状态未清理该字段的情况。"""
+    log = task.get("failed_log")
+    if not log or task.get("tested_tree"):
+        return None
+    for event in reversed(task.get("history", [])):
+        if event.get("step") == "ROLLBACK":
+            break
+        if event.get("step") == "TEST":
+            tests = event.get("tests") or []
+            if event.get("result") == "OK" or (tests and all(t.get("code") == 0 for t in tests)):
+                return None
+            return log
+    return log
+
+
+def _suite_summary(suite, log_path):
+    """成功测试套件仅摘录简短结果行，避免把冗长日志尾部带入审查提示词。"""
+    if suite["code"] != 0:
+        return _failure_excerpt(log_path)
+    lines = [line.strip() for line in tail(log_path).splitlines() if line.strip()]
+    # 日志未超出 tail 窗口时首行为 run_test 写入的 JSON argv，跳过以免重复展示
+    if lines and lines[0].startswith("[") and lines[0].endswith("]"):
+        lines = lines[1:]
+    summary = []
+    exit_line = None
+    for line in lines:
+        if re.fullmatch(r"exit=\S+ elapsed=\S+", line):
+            exit_line = line
+        elif (re.fullmatch(r"Ran \d+ tests? in .+", line)
+              or re.fullmatch(r"OK(?: \([^)]+\))?", line)
+              or re.search(r"\b\d+\s+passed\b", line)):
+            summary.append(line[:240])
+    if summary:
+        out = summary[-3:]
+        if exit_line:
+            out.append(exit_line)
+        return "\n".join(out)
+    if exit_line:
+        return exit_line
+    return f"OK (log: {suite['log']})"
+
+
 def timeline(output, protocol, paths):
     """只摘取客户端日志中与时序相关的条目，不转发实施者的自由文本。"""
     if protocol not in ("agy", "codex"):
@@ -82,8 +179,51 @@ def serialize_folded_patch(body: bytes, stats: bytes, folded_text: str) -> bytes
     return patch_bytes
 
 
+def format_incremental(info: dict) -> str:
+    """格式化增量复审元信息、全任务累计变更清单与累计差异补查方式。"""
+    start = info["task_start_tree"]
+    base = info["base_tree"]
+    tested = info["tested_tree"]
+    changes = info.get("cumulative_changes") or {}
+    change_lines = [f"{flag}\t{path}" for path, flag in sorted(changes.items())] or ["(无)"]
+    parts = [
+        "\n".join([
+            "审查模式：增量复审（下方“当前差异”为相对基准驳回快照的完整本轮差异或其按需必审清单，包含恢复回任务起点的文件）。",
+            f"任务起点快照：{start}",
+            f"基准驳回快照：{base}（审查记录 #{info['base_seq']}）",
+            f"候选已测快照：{tested}",
+            "请优先逐条核验基准驳回遗留项与本轮改动引入的新风险；若存在关联影响，请按需扩查累计差异。",
+        ]),
+        "全任务累计变更清单（任务起点 → 当前候选）：\n" + "\n".join(change_lines),
+    ]
+    mat_dir = info.get("material_dir")
+    if mat_dir:
+        file_lines = [f"- {mat_dir}/{item['name']}：{item['purpose']}"
+                      for item in (info.get("material_files") or [])]
+        parts.append("\n".join([
+            f"累计差异补查方式（隔离审查副本内专用只读资料目录 {mat_dir}/，与项目路径隔离，不得修改任何文件）：",
+            *file_lines,
+            "若所需资料缺失或无法读取，不得假设通过，须返回 VERDICT: BLOCKED 并说明所缺资料。",
+        ]))
+    else:
+        gen = info.get("generated_paths") or []
+        cmds = [
+            "累计差异补查方式（真实仓库只读 Git 比较，禁用外部 diff/textconv，生成文件仅查看统计）：",
+            f"- 累计清单：git --no-optional-locks --literal-pathspecs diff --no-ext-diff --no-textconv --no-renames --name-status {start} {tested}",
+            f"- 补查非生成文件：git --no-optional-locks --literal-pathspecs diff --no-ext-diff --no-textconv --no-renames --diff-filter=<status> {start} {tested} -- <path>",
+        ]
+        if gen:
+            cmds.append("生成文件清单：" + json.dumps(gen, ensure_ascii=False))
+            cmds.append(
+                f"- 生成文件仅统计：git --no-optional-locks --literal-pathspecs diff --no-ext-diff --no-textconv --stat {start} {tested} -- <generated_path>"
+            )
+        cmds.append("将 <status> 替换为累计清单中该文件的单个状态字母，避免目录与文件互换时带出生成文件正文。将路径占位符替换为清单内单个文件的完整相对路径，按当前 shell 的字面量规则引用。")
+        parts.append("\n".join(cmds))
+    return "\n\n".join(parts)
+
+
 def build(root, folder, role, template, state, spec, commands, patch, stats, project_rules,
-          folded=""):
+          folded="", incremental=None, allow_missing_review=False):
     raw = checked_path(root, template).read_bytes()
     task = state["tasks"][spec["id"]]
     sections = [raw.decode("utf-8"), f"步骤 {role.upper()}，独立新会话",
@@ -103,11 +243,21 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
         if task.get("interruption"):
             sections.append(f"上次中断，可能存在未完成改动。{task['interruption']}")
         for log in spec.get("final_logs", []):
-            sections.extend([f"最终回归记录 {log}", tail(folder / log)])
+            sections.extend([f"最终回归记录 {log}", _failure_excerpt(folder / log)])
     if stats.strip():
         sections.extend(["变更统计", stats.decode("utf-8", errors="replace")])
     if role == "review":
-        sections.append(f"已验证快照 {task['tested_tree']}")
+        # 测试返工及补证不算审查驳回，回滚之前的结论不影响当前审查重点。
+        rejected = 0
+        for event in reversed(task["history"]):
+            if event["step"] == "ROLLBACK":
+                break
+            if event["step"] == "REVIEW" and event.get("verdict") == "REJECT":
+                rejected += 1
+        stage = ("首审", "复审", "收尾复审")[min(rejected, 2)]
+        sections.append(f"审查阶段：{stage}\n已验证快照 {task['tested_tree']}")
+        if incremental:
+            sections.extend(["增量复审说明", format_incremental(incremental)])
         impl = next((e for e in reversed(task["history"]) if e["step"] == "IMPLEMENT"), None)
         if impl and impl.get("protocol") and impl["result"] == "OK":
             trace = timeline(folder / impl["output"], impl["protocol"], spec["allowed_files"])
@@ -121,12 +271,21 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
                     header = f"回归对照（相同命令，新版测试叠加在{base_desc}上；独立重放，不证明实施时序）"
                 else:
                     header = "回归对照（相同命令，新版测试叠加在起点代码上；独立重放，不证明实施时序）"
-                sections.extend([header, json.dumps(control, ensure_ascii=False), tail(folder / control["log"])])
-            sections.extend([f"测试 {suite['argv']} 退出码 {suite['code']}", tail(folder / suite["log"])])
-    elif task.get("failed_log"):
-        sections.extend(["上次失败日志", tail(folder / task["failed_log"])])
-    if task.get("last_review"):
-        sections.extend(["上次独立审查", (folder / task["last_review"]).read_text(encoding="utf-8")])
+                sections.extend([header, json.dumps(control, ensure_ascii=False),
+                                 _failure_excerpt(folder / control["log"])])
+            sections.extend([f"测试 {suite['argv']} 退出码 {suite['code']}",
+                             _suite_summary(suite, folder / suite["log"])])
+    elif failed_log := _active_failed_log(task):
+        sections.extend(["上次失败日志", _failure_excerpt(folder / failed_log)])
+    if role == "review" and incremental:
+        sections.extend([f"基准驳回原文（审查记录 #{incremental['base_seq']}）",
+                         incremental["base_receipt"]])
+    elif task.get("last_review"):
+        try:
+            sections.extend(["上次独立审查", (folder / task["last_review"]).read_text(encoding="utf-8")])
+        except FileNotFoundError:
+            if not allow_missing_review:
+                raise
     if folded:
         sections.extend([FOLDED_HEADING, folded])
     sections.extend(["当前差异", patch.decode("utf-8", errors="replace")])

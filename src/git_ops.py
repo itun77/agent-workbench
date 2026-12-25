@@ -1,16 +1,17 @@
 import errno
 import hashlib
 import os
+import json
 import re
 import shutil
 import stat
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import checked_path, is_link, matches
 from .models import Baseline, Blocked, Reason
 
-# 仅对常见结构化数据/结果文件在审查超限时自动折叠，源码与文档仍保持全文审查或触发 diff_too_large。
+# 仅对常见结构化数据/结果文件在审查超限时自动折叠，源码与文档保持完整交付。
 AUTO_FOLD_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson", ".csv", ".tsv"})
 # 单文件差异不低于 32 KiB 才纳入自动折叠，避免小型配置与记录文件被连带折叠。
 AUTO_FOLD_MIN_BYTES = 32 * 1024
@@ -189,6 +190,47 @@ class Snapshots:
         except (ValueError, subprocess.CalledProcessError):
             return False
 
+    def path_exists_in_tree(self, tree: str, path: str) -> bool:
+        """检查路径在指定 Git tree 中是否已存在（含大小写冲突路径或同名父级文件）。"""
+        _tree(tree)
+        if self._git("ls-tree", "-z", tree, "--", path):
+            return True
+        target = path.casefold()
+        target_prefix = target + "/"
+        for row in _paths(self._git("ls-tree", "-r", "-z", tree)):
+            found = row.split("\t", 1)[1].casefold()
+            if found == target or found.startswith(target_prefix) or target.startswith(found + "/"):
+                return True
+        return False
+
+    def read_blob(self, tree: str, path: str, *, max_bytes: int) -> bytes:
+        """从指定 Git tree 按字面路径读取普通文件 blob，先校验类型与大小上限。"""
+        _tree(tree)
+        entries = _paths(self._git("ls-tree", "-l", "-z", tree, "--", path))
+        if not entries:
+            raise ValueError(f"最终快照缺少声明的结果文件 {path}")
+        if len(entries) != 1:
+            raise ValueError(f"结果路径匹配到多个条目 {path}")
+        header, found_path = entries[0].split("\t", 1)
+        if found_path != path:
+            raise ValueError(f"结果路径不匹配 {path}")
+        parts = header.split()
+        if len(parts) != 4:
+            raise ValueError(f"无法解析快照条目 {path}")
+        mode, kind, oid, size_text = parts
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise ValueError(f"结果路径必须是普通文件 {path}")
+        try:
+            size = int(size_text)
+        except ValueError as exc:
+            raise ValueError(f"结果文件大小无效 {path}") from exc
+        if size < 0 or size > max_bytes:
+            raise ValueError(f"结果文件超过大小上限 {size}/{max_bytes} 字节")
+        data = self._git("cat-file", "blob", oid)
+        if len(data) != size or len(data) > max_bytes:
+            raise ValueError(f"结果文件大小与快照不一致 {path}")
+        return data
+
     def snapshot(self, label=None):
         self._check_sizes()
         self._git("add", "-A")
@@ -219,34 +261,60 @@ class Snapshots:
         return [p for p in self.changes(before, after)
                 if p not in extra and not any(matches(rule, p) for rule in patterns)]
 
+    def _core_patch(self, before, after, core, changes, *, code_only=False):
+        # 字面路径也会匹配另一棵树中的同名目录。此时父文件和子文件必为反向增删。
+        parents = {str(parent) for p in changes for parent in PurePosixPath(p).parents}
+        ordinary = [p for p in core if p not in parents]
+        args = ("diff", "--no-ext-diff", "--no-textconv")
+        parts = []
+        if ordinary:
+            patch = self._git(*args, "--find-renames", before, after, "--", *ordinary)
+            if code_only:
+                # 在同一组路径上配对后再过滤，避免跨后缀改名被重新识别为整文件增删。
+                groups = self._change_groups(before, after, ordinary)
+                sections = re.split(rb"(?m)(?=^diff --git )", patch)[1:]
+                if b"".join(sections) != patch:
+                    raise ValueError("无法识别差异边界")
+                patch = b"".join(section for group, section in zip(groups, sections, strict=True)
+                                 if all(Path(p).suffix.casefold() not in AUTO_FOLD_SUFFIXES for p in group))
+            parts.append(patch)
+        for path in core:
+            if path in parents and not (code_only and Path(path).suffix.casefold() in AUTO_FOLD_SUFFIXES):
+                parts.append(self._git(*args, "--no-renames", "--diff-filter=" + changes[path],
+                                       before, after, "--", path))
+        return b"".join(parts)
+
     def patch(self, before, after, generated):
         core, auto = [], []
-        for path in self.changes(before, after):
+        changes = self.changes(before, after)
+        for path in changes:
             group = auto if any(matches(pattern, path) for pattern in generated) else core
             group.append(path)
-        # 空 pathspec 会把 diff 扩大到整棵树。
-        body = self._git("diff", "--find-renames", before, after, "--", *core) if core else b""
-        stats = self._git("diff", "--stat", before, after, "--", *auto) if auto else b""
+        # 空 pathspec 会把 diff 扩大到整棵树；禁用外部 diff/textconv 避免钩子干扰。
+        body = self._core_patch(before, after, core, changes)
+        stats = (self._git("diff", "--no-ext-diff", "--no-textconv", "--stat",
+                           before, after, "--", *auto) if auto else b"")
         return body, stats
 
     def _renamed_paths(self, before, after, core):
         """按与 patch() 一致的 core 集合识别重命名涉及的源路径与目标路径，避免折叠拆分重命名。"""
+        return {p for group in self._change_groups(before, after, core) if len(group) == 2 for p in group}
+
+    def _change_groups(self, before, after, core):
         if not core:
-            return set()
-        raw = self._git("diff", "--find-renames", "--name-status", "-z",
+            return
+        raw = self._git("diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status", "-z",
                         _tree(before), _tree(after), "--", *core)
         tokens = _paths(raw)
-        renamed = set()
         i = 0
         while i < len(tokens):
             status = tokens[i]
             if status.startswith(("R", "C")):
-                renamed.add(tokens[i + 1])
-                renamed.add(tokens[i + 2])
+                yield tokens[i + 1], tokens[i + 2]
                 i += 3
             else:
+                yield (tokens[i + 1],)
                 i += 2
-        return renamed
 
     def _blob_oid(self, tree, path):
         """校验指定快照中的条目是否为非可执行普通文件 blob（100644）并返回对象 ID；否则返回 None。"""
@@ -267,6 +335,38 @@ class Snapshots:
         content = self._git("cat-file", "blob", oid)
         return len(content), hashlib.sha256(content).hexdigest()
 
+    def _review_segments(self, before, after, generated, folded):
+        changes = self.changes(before, after)
+        paths = [path for path in changes if path not in folded
+                 and not any(matches(rule, path) for rule in generated)]
+        if len(self._core_patch(before, after, paths, changes, code_only=True)) < AUTO_FOLD_MIN_BYTES:
+            return None
+        rows, parts = [], []
+        line = 1
+        for path in paths:
+            status = changes[path]
+            if status not in ("A", "D", "M"):
+                return None
+            # 拆开改名两端，状态过滤防止同名目录带出其他文件。
+            part = self._git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                             "--diff-filter=" + status, before, after, "--", path)
+            try:
+                part.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if not part.endswith(b"\n") or b"\0" in part or b"\nBinary files " in part:
+                return None
+            for tree, absent in ((before, "A"), (after, "D")):
+                if status != absent:
+                    entry = self._git("ls-tree", "-z", tree, "--", path)
+                    if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+                        return None
+            end = line + part.count(b"\n")
+            rows.append(f"{status} {json.dumps(path, ensure_ascii=False)} L{line}-{end - 1}")
+            parts.append(part)
+            line = end
+        return rows, b"".join(parts)
+
     def fold_candidates(self, before, after, generated, min_bytes=AUTO_FOLD_MIN_BYTES):
         """筛出审查超限时允许自动折叠的大型结构化数据文件，按差异体积降序、路径升序稳定排列。"""
         before, after = _tree(before), _tree(after)
@@ -283,7 +383,7 @@ class Snapshots:
                 continue
             if Path(path).suffix.casefold() not in AUTO_FOLD_SUFFIXES:
                 continue
-            diff_bytes = len(self._git("diff", before, after, "--", path))
+            diff_bytes = len(self._git("diff", "--no-ext-diff", "--no-textconv", before, after, "--", path))
             if diff_bytes < min_bytes:
                 continue
             # 仅折叠普通文件的新增和修改，排除链接或类型异常条目；blob 内容延迟到确定折叠时再读取。
@@ -303,14 +403,15 @@ class Snapshots:
         folded_paths = [item[0] for item in folded]
         folded_set = set(folded_paths)
         core, auto = [], []
-        for path in self.changes(before, after):
+        changes = self.changes(before, after)
+        for path in changes:
             if path in folded_set:
                 continue
             group = auto if any(matches(pattern, path) for pattern in generated) else core
             group.append(path)
-        body = self._git("diff", "--find-renames", before, after, "--", *core) if core else b""
-        stats = self._git("diff", "--stat", before, after, "--", *auto) if auto else b""
-        folded_stat = self._git("diff", "--stat", before, after, "--", *folded_paths) if folded_paths else b""
+        body = self._core_patch(before, after, core, changes)
+        stats = self._git("diff", "--no-ext-diff", "--no-textconv", "--stat", before, after, "--", *auto) if auto else b""
+        folded_stat = self._git("diff", "--no-ext-diff", "--no-textconv", "--stat", before, after, "--", *folded_paths) if folded_paths else b""
         meta = []
         for path, status, diff_bytes, before_oid, after_oid in folded:
             before_bytes, before_sha = self._read_blob(before_oid) if before_oid is not None else (None, None)
@@ -361,6 +462,34 @@ class Snapshots:
         self.repo.git("read-tree", _tree(target), index=index)
         self._export_index(index, workspace, "审查副本")
         return workspace
+
+    def write_review_materials(self, workspace: Path, materials: dict[str, bytes]) -> str:
+        """在临时审查副本内新建独占不冲突的资料子目录，写入固定文件名资料并与项目路径隔离。"""
+        root = workspace.resolve(strict=True)
+        if root == self.repo.root or self.repo.root.is_relative_to(root) or root.is_relative_to(self.repo.root):
+            raise ValueError("资料目录只能写入独立临时审查副本")
+        for name in materials:
+            if not isinstance(name, str) or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                raise ValueError(f"非法的审查资料文件名 {name!r}")
+        base_name = ".wb_review_materials"
+        mat_dir = None
+        for index in range(1000):
+            candidate_name = base_name if index == 0 else f"{base_name}_{index}"
+            candidate = root / candidate_name
+            if candidate.exists() or candidate.is_symlink():
+                continue
+            try:
+                candidate.mkdir(exist_ok=False)
+            except FileExistsError:
+                continue
+            mat_dir = candidate
+            break
+        if mat_dir is None:
+            raise ValueError("无法在审查副本中创建独占资料子目录")
+        for name, content in materials.items():
+            with (mat_dir / name).open("xb") as stream:
+                stream.write(content)
+        return mat_dir.name
 
     def restore_files(self, target, paths):
         if paths:

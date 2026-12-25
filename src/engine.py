@@ -2,20 +2,24 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import context, report
-from .config import (ENGINE_ROOT, checked_path, load_config, load_project, matches, parse_tasks,
+from . import context, regression, report, review_prep
+from .config import (ENGINE_ROOT, checked_path, is_link, load_config, load_project,
                      read_design, resolve_home, validate_tasks)
 from .git_ops import Repository, Snapshots, child_env, tree_fingerprint
-from .lock import RepoLock, allocate_run, file_lock
+from .lock import RepoLock, allocate_run, file_lock, request_lock
 from .models import Baseline, Blocked, Reason as R
-from .runners import prompt_limit, route, stop_tree, verdict
+from .request_store import (RequestConflict, RequestUnavailable, _FrozenInput,
+                            load_request_binding, publish_request_binding, validate_request_id)
+from .runners import coverage, encode_prompt, prompt_limit, route, stop_tree, verdict
 
 
 TERMINAL = {"DONE", "ABORTED"}
@@ -93,6 +97,7 @@ class Engine:
         self.home = resolve_home(home)
         self.factory = factory
         self.on_progress = on_progress
+        self.reused = False
 
     def _emit(self, kind, **data):
         if self.on_progress is not None:
@@ -101,17 +106,16 @@ class Engine:
     def save(self):
         report.save_state(self.folder, self.s)
 
-    def init(self, path, allow_dirty=False):
-        load_config(self.root, self.home)
-        project, plan = validate_tasks(path, self.root, self.home)
-        payload = path.read_bytes()
-        if parse_tasks(json.loads(payload), project) != plan:
-            raise ValueError("校验期间任务单发生变化")
+    def _init_fresh(self, path, payload: bytes, tasks_sha256: str, project, plan,
+                    allow_dirty: bool, request_id: str | None, binding_path: Path | None):
         repo = Repository(project.workspace)
         self.folder = allocate_run(self.home)
         with file_lock(self.folder / "run.lock"):
             lock = RepoLock(repo.common_dir, self.folder, repo.root)
             lock.acquire()
+            binding_published = False
+            start = None
+            snaps = None
             try:
                 if not allow_dirty:
                     repo.check_clean(plan.design_doc)
@@ -124,14 +128,17 @@ class Engine:
                 commit, dirty = engine_version(self.root)
                 snaps = Snapshots(repo, self.folder, project.untracked_max_mb)
                 start = snaps.snapshot("start")
+                if plan.result_file is not None and snaps.path_exists_in_tree(start, plan.result_file):
+                    raise ValueError(f"起始快照已存在声明的结果文件 {plan.result_file}")
                 repo.check(baseline)
                 self.s = dict(
                     state_version=1, run_id=self.folder.name, project=plan.project,
                     title=plan.title, global_constraints=list(plan.global_constraints),
-                    design_doc=plan.design_doc, workspace=str(repo.root), git_common_dir=str(repo.common_dir),
+                    design_doc=plan.design_doc, result_file=plan.result_file,
+                    workspace=str(repo.root), git_common_dir=str(repo.common_dir),
                     engine_commit=commit, engine_dirty=dirty, allow_dirty=allow_dirty,
                     project_config={**asdict(project), "workspace": str(repo.root)},
-                    tasks_sha256=hashlib.sha256(payload).hexdigest(), started_at=now(), ended_at=None,
+                    tasks_sha256=tasks_sha256, started_at=now(), ended_at=None,
                     status="READY", pause_reason="none", pause_detail="", base_head=baseline.head,
                     base_branch=baseline.branch, base_index_fingerprint=baseline.index_fingerprint,
                     tree_run_start=start, task_order=[t.id for t in plan.tasks],
@@ -139,13 +146,74 @@ class Engine:
                     tasks={t.id: new_task(t.title) for t in plan.tasks}, repair_specs={},
                     in_flight=None, manual_pending=None, post=None, backup_seq=0,
                     final={"seq": 0, "tree": None, "history": []})
+                if request_id is not None:
+                    self.s["request_id"] = request_id
+                    publish_request_binding(
+                        binding_path,
+                        project=plan.project,
+                        request_id=request_id,
+                        run_id=self.folder.name,
+                        tasks_sha256=tasks_sha256,
+                        allow_dirty=allow_dirty,
+                        workspace=str(repo.root),
+                        created_at=now(),
+                    )
+                    binding_published = True
                 self.save()
-            except Exception:
+            except Exception as exc:
                 if not (self.folder / "state.json").exists():
+                    if snaps is not None and start is not None:
+                        try:
+                            repo.git("update-ref", "-d", snaps.prefix + "start", start)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
                     lock.release()
+                if binding_published:
+                    raise RequestUnavailable(
+                        f"请求绑定已发布但初始状态保存失败，需人工核查 {self.folder.name}"
+                    ) from exc
                 raise
             self._retire_refs(repo)
             return self.s
+
+    def init(self, path, allow_dirty=False, request_id=None, expected_project=None):
+        self.reused = False
+        allow_dirty = bool(allow_dirty)
+        if request_id is not None:
+            validate_request_id(request_id)
+        load_config(self.root, self.home)
+        payload = path.read_bytes()
+        project, plan = validate_tasks(_FrozenInput(payload), self.root, self.home)
+        report.validate_plan_utf8(plan)
+        if expected_project is not None and project != expected_project:
+            raise ValueError("校验期间项目配置发生变化")
+        tasks_sha256 = hashlib.sha256(payload).hexdigest()
+        if request_id is None:
+            return self._init_fresh(path, payload, tasks_sha256, project, plan, allow_dirty, None, None)
+        with ExitStack() as stack:
+            try:
+                binding_path = stack.enter_context(request_lock(self.home, plan.project, request_id))
+            except ValueError as exc:
+                raise RequestUnavailable(f"请求目录或锁路径不可用，需人工核查：{exc}") from exc
+            hit = load_request_binding(
+                self.home,
+                binding_path,
+                project=plan.project,
+                request_id=request_id,
+                tasks_sha256=tasks_sha256,
+                allow_dirty=allow_dirty,
+                workspace=str(project.workspace),
+                plan=plan,
+                read_state=read_state,
+                is_link_fn=is_link,
+            )
+            if hit is not None:
+                self.folder, self.s = hit
+                self.reused = True
+                return self.s
+            return self._init_fresh(
+                path, payload, tasks_sha256, project, plan, allow_dirty, request_id, binding_path,
+            )
 
     def _retire_refs(self, repo):
         # 只清理本实例可证明已经结束、且绑定同一共享目录的运行。
@@ -225,6 +293,7 @@ class Engine:
                     s.pop("closing")
                     s["ended_at"] = None
                     s["final"]["tree"] = None
+                    s.pop("delivery", None)
                     self.save()
                 else:
                     return self._finish(s["closing"])
@@ -410,6 +479,8 @@ class Engine:
             if why == R.MAX_REVISIONS:
                 self.task["round"] += 1
                 self.task["extra_rounds"] += 1
+            if start == "review" and self.task.get("tested_tree"):
+                self.task["force_full_review_tree"] = self.task["tested_tree"]
             s["post"] = None
         if why == R.INTERRUPTED and self.step == "REVIEW":
             self._check_review(self._tree())
@@ -424,6 +495,18 @@ class Engine:
         skipped = tree == self.task["tree_pre"]
         if not skipped and tree != self.task["tested_tree"]:
             raise ValueError("当前版本没有有效测试凭证")
+        if not skipped:
+            latest = next((e for e in reversed(self.task["history"])
+                           if e["step"] == "REVIEW" and e.get("tree") == tree), None)
+            if latest and latest.get("delivery_mode") == "on_demand":
+                review_prep.verify_review_patch(self, latest)
+            # 回到实施但未修改时仍可能沿用测试凭证，放行前一律按审查角色重建必审材料。
+            try:
+                self._dispatch(verify_tree=tree)
+            except OSError as exc:
+                raise Blocked(R.REVIEW_BLOCKED, f"无法重建必审材料：{exc}") from exc
+        else:
+            review_prep.review_base(self)
         self.task["skipped"] = skipped
         self._event("APPROVE", R.OVERRIDE, override_reason=reason,
                     related_review_seq=self.task.get("review_seq"))
@@ -439,7 +522,7 @@ class Engine:
                  changed_files=list(self.snap.changes(t["tree_pre"], tree)))
         s["current_task_index"] += 1
         step = "FINAL" if s["current_task_index"] == len(s["task_order"]) else "IMPLEMENT"
-        s.update(current_step=step, pause_reason="none", pause_detail="")
+        s.update(current_step=step, pause_reason="none", pause_detail="", post=None)
         self._enter()
         self.save()
 
@@ -461,58 +544,34 @@ class Engine:
             extra = spec.get("test_args", [])
         return {name: self.cfg["test_suites"][name] + extra for name in names}
 
-    def _fold_review(self, before, after, template, rules, name, limit, body, size=None):
-        """审查超限时按单文件差异从大到小自动折叠结构化数据文件，并复验正文与提示词上限。"""
-        diff_limit = self.cfg["diff_max_bytes"]
-        candidates = self.snap.fold_candidates(before, after, self.cfg["generated_files"])
-        if not candidates:
-            if len(body) > diff_limit:
-                raise Blocked(R.DIFF_LARGE, f"审查正文 {len(body)} 字节")
-            raise Blocked(R.DIFF_LARGE,
-                          f"审查提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
-        folded = []
-        count = 0
-        folded_text = ""
-        folded_meta = []
-        total_diff = len(body)
-        # 按当前超出量批量选取足够多的最大候选文件，避免逐文件重复执行 git diff。
-        while count < len(candidates):
-            need = max(0, total_diff - diff_limit)
-            if limit is not None and size is not None:
-                need = max(need, size - limit)
-            shed = 0
-            while count < len(candidates) and (shed == 0 or shed < need):
-                item = candidates[count]
-                folded.append(item)
-                shed += item[2]
-                count += 1
-            body, stats, folded_stat, folded_meta = self.snap.patch_with_folded(
-                before, after, self.cfg["generated_files"], folded)
-            folded_text = context.format_folded(folded_stat, folded_meta)
-            # 折叠摘要（含标题、换行与 generated_files 统计段）计入 diff 预算，与落盘补丁保持同一字节口径。
-            total_diff = len(context.serialize_folded_patch(body, stats, folded_text))
-            if total_diff > diff_limit:
-                size = None
-                continue
-            prompt, digest = context.build(self.root, self.folder, "review", template, self.s,
-                                           self.specs[self.key], self._commands(), body, stats,
-                                           rules, folded=folded_text)
-            size = len(prompt.encode("utf-8"))
-            if limit is None or size <= limit:
-                return body, stats, folded_text, folded_meta, prompt, digest
-        if total_diff > diff_limit:
-            raise Blocked(R.DIFF_LARGE, f"审查正文 {total_diff} 字节")
-        raise Blocked(R.DIFF_LARGE,
-                      f"审查提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
-
-    def _dispatch(self):
+    def _dispatch(self, *, verify_tree=None):
         s, t = self.s, self.task
+        # 上次审查输出对应当前周期解析失败事件时允许该临时回执缺失；
+        # 增量审查基准回执仍由 review_prep.review_base() 单独严格校验。
+        allow_missing_review = False
+        if t.get("last_review"):
+            for ev in reversed(t["history"]):
+                if ev["step"] == "ROLLBACK":
+                    break
+                if ev["step"] == "REVIEW" and ev.get("output") == t["last_review"]:
+                    allow_missing_review = ev.get("failure_class") == R.PARSE_FAILED
+                    break
         tree = self._tree()
+        review = verify_tree is not None or self.step == "REVIEW"
+        if verify_tree is not None and tree != verify_tree:
+            raise Blocked(R.REVIEW_MUTATED, "放行核验期间现场已变化")
+        base = review_prep.review_base(self)
+        if review and not self.snap.tree_exists(t["tree_pre"]):
+            raise Blocked(R.REVIEW_BLOCKED, f"任务起点快照缺失或损坏：{t['tree_pre']}")
         self._scope(tree)
-        review = self.step == "REVIEW"
         if review and tree != t["tested_tree"]:
             return self._run("TEST")
-        body, stats = self.snap.patch(t["tree_pre"], tree, self.cfg["generated_files"])
+        try:
+            body, stats = self.snap.patch(t["tree_pre"], tree, self.cfg["generated_files"])
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            if review:
+                raise Blocked(R.REVIEW_BLOCKED, f"无法生成审查差异：{exc}") from exc
+            raise
         degraded = False
         folded_text = ""
         folded_meta = []
@@ -520,7 +579,7 @@ class Engine:
             body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
             stats = b""
             degraded = True
-        role = self.step.lower()
+        role = "review" if review else self.step.lower()
         cfg = self.config["roles"][role]
         selection = route(self.config, s["role_overrides"], role)
         name, model = selection["runner"], selection["model"]
@@ -529,57 +588,95 @@ class Engine:
         if (self.repo.root / "AGENTS.md").exists():
             rules = read_design(self.repo.root, "AGENTS.md").decode("utf-8")
         limit = prompt_limit(backend)
-        if review and len(body) > self.cfg["diff_max_bytes"]:
-            body, stats, folded_text, folded_meta, prompt, digest = self._fold_review(
-                t["tree_pre"], tree, cfg["prompt"], rules, name, limit, body)
-        else:
-            prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
-                                           self.specs[self.key], self._commands(), body, stats, rules)
-            size = len(prompt.encode("utf-8"))
-            if limit is not None and size > limit:
-                if review:
-                    body, stats, folded_text, folded_meta, prompt, digest = self._fold_review(
-                        t["tree_pre"], tree, cfg["prompt"], rules, name, limit, body, size)
-                else:
-                    if not degraded:
-                        body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
-                        stats = b""
-                        prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
-                                                       self.specs[self.key], self._commands(), body, stats, rules)
-                        size = len(prompt.encode("utf-8"))
-                    if size > limit:
-                        raise Blocked(R.DIFF_LARGE,
-                                      f"实施提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
-        if self.factory is None:
-            return self._pause(R.RUNNER_FAILED, "未传入 Runner 工厂")
-        prefix = self._reserve(self.step) + ("_review" if review else "_impl")
+        review_mode = "full" if review else None
+        incremental = None
+        diff_before = t["tree_pre"]
         if review:
-            (self.folder / (prefix + ".patch")).write_bytes(
-                context.serialize_folded_patch(body, stats, folded_text))
-        prompt_file = prefix + "_prompt.md"
-        with (self.folder / prompt_file).open("x", encoding="utf-8", newline="\n") as f:
-            f.write(prompt)
-        output = prefix + (".md" if review else ".log")
-        extra_event = {"folded_files": folded_meta} if folded_meta else {}
-        event = self._event(self.step, runner=name, requested_model=model, prompt_sha=digest,
-                            prompt=prompt_file, output=output, tree=tree, protocol=backend.get("protocol"),
-                            **extra_event)
-        runner = self.factory(name, backend)
+            incremental = review_prep.prepare_incremental_review(self, tree, body, stats, base)
+            if incremental is not None:
+                review_mode = "incremental"
+                diff_before = incremental["base_tree"]
+                body = incremental["delta_body"]
+                stats = incremental["delta_stats"]
+        manifest_bytes = None
         copy_dir = None
         workdir = self.repo.root
         copy_before = None
-        if review and backend.get("protocol") == "agy":
-            # Windows 超时后残留子进程可能占用副本文件，清理失败不应掩盖本次执行结果。
-            copy_dir = TemporaryDirectory(prefix="wb-review-", ignore_cleanup_errors=True)
-            try:
-                workdir = self.snap.review_copy(tree, Path(copy_dir.name))
-            except ValueError as exc:
-                copy_dir.cleanup()
-                raise Blocked(R.REVIEW_BLOCKED, f"审查副本导出失败：{exc}") from exc
-            copy_before = tree_fingerprint(workdir)
-        self._begin(event)
-        self._emit("step_start", step=self.step, round=t["round"], runner=name, model=model)
         try:
+            if review and backend.get("protocol") == "agy":
+                # Windows 超时后残留子进程可能占用副本文件，清理失败不应掩盖本次执行结果。
+                copy_dir = TemporaryDirectory(prefix="wb-review-", ignore_cleanup_errors=True)
+                try:
+                    workdir = self.snap.review_copy(tree, Path(copy_dir.name))
+                    if incremental is not None:
+                        materials, prompt_files = review_prep.build_agy_incremental_materials(incremental)
+                        mat_dir = self.snap.write_review_materials(workdir, materials)
+                        if any((workdir / mat_dir / key).read_bytes() != data for key, data in materials.items()):
+                            raise ValueError("累计资料校验失败")
+                        incremental["material_dir"] = mat_dir
+                        incremental["material_files"] = prompt_files
+                except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                    raise Blocked(R.REVIEW_BLOCKED, f"审查副本或资料导出失败：{exc}") from exc
+            if review and len(body) > self.cfg["diff_max_bytes"]:
+                body, stats, folded_text, folded_meta, prompt, digest, manifest_bytes = review_prep.fold_review(
+                    self, diff_before, tree, cfg["prompt"], rules, name, backend, limit, body, stats, workdir,
+                    incremental=incremental, allow_missing_review=allow_missing_review)
+            else:
+                prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
+                                               self.specs[self.key], self._commands(), body, stats,
+                                               rules, incremental=incremental, allow_missing_review=allow_missing_review)
+                size = len(encode_prompt(prompt, backend))
+                if limit is not None and size > limit:
+                    if review:
+                        body, stats, folded_text, folded_meta, prompt, digest, manifest_bytes = review_prep.fold_review(
+                            self, diff_before, tree, cfg["prompt"], rules, name, backend, limit, body, stats, workdir,
+                            size, incremental=incremental, allow_missing_review=allow_missing_review)
+                    else:
+                        if not degraded:
+                            body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
+                            stats = b""
+                            prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
+                                                           self.specs[self.key], self._commands(), body, stats, rules,
+                                                           allow_missing_review=allow_missing_review)
+                            size = len(encode_prompt(prompt, backend))
+                        if size > limit:
+                            raise Blocked(R.DIFF_LARGE,
+                                          f"实施提示词 {size} 字节超过 {name} 上限 {limit} 字节（差异 {len(body)} 字节）")
+            if copy_dir is not None:
+                copy_before = tree_fingerprint(workdir)
+            # 组装提示词时才会读取测试与回归对照日志，完成这一步才可人工放行。
+            if verify_tree is not None:
+                return
+            if self.factory is None:
+                return self._pause(R.RUNNER_FAILED, "未传入 Runner 工厂")
+            prefix = self._reserve(self.step) + ("_review" if review else "_impl")
+            if review:
+                review_patch = context.serialize_folded_patch(body, stats, folded_text)
+                (self.folder / (prefix + ".patch")).write_bytes(review_patch)
+            prompt_file = prefix + "_prompt.md"
+            with (self.folder / prompt_file).open("x", encoding="utf-8", newline="\n") as f:
+                f.write(prompt)
+            output = prefix + (".md" if review else ".log")
+            extra_event = {}
+            if folded_meta:
+                extra_event["folded_files"] = folded_meta
+            if review:
+                extra_event.update(delivery_mode="on_demand" if manifest_bytes else "folded" if folded_meta else "inline",
+                                   prompt_bytes=len(encode_prompt(prompt, backend)),
+                                   diff_bytes=manifest_bytes or len(review_patch))
+                if manifest_bytes:
+                    extra_event["patch_sha256"] = hashlib.sha256(review_patch).hexdigest()
+                extra_event["review_mode"] = review_mode
+                extra_event["review_scope"] = review_prep.current_review_scope(self)
+                if incremental is not None:
+                    extra_event["review_base_tree"] = incremental["base_tree"]
+                    extra_event["review_base_seq"] = incremental["base_seq"]
+            event = self._event(self.step, runner=name, requested_model=model, prompt_sha=digest,
+                                prompt=prompt_file, output=output, tree=tree, protocol=backend.get("protocol"),
+                                **extra_event)
+            runner = self.factory(name, backend)
+            self._begin(event)
+            self._emit("step_start", step=self.step, round=t["round"], runner=name, model=model)
             try:
                 result = runner.run(prompt, workdir, self.folder / output, model,
                                     cfg["timeout_sec"], self.step)
@@ -607,6 +704,15 @@ class Engine:
         if result.status == "WAITING_MANUAL":
             if result.packet:
                 pending["packet"] = str(result.packet)
+                if manifest_bytes:
+                    try:
+                        event["packet"] = Path(result.packet).relative_to(self.folder).as_posix()
+                        raw = checked_path(self.folder, event["packet"]).read_bytes()
+                        if not raw.endswith(prompt.encode("utf-8")):
+                            raise ValueError("交接包与提示词不一致")
+                        event["packet_sha256"] = hashlib.sha256(raw).hexdigest()
+                    except (OSError, ValueError) as exc:
+                        raise Blocked(R.REVIEW_BLOCKED, f"人工交接包不可用：{exc}") from exc
             s.update(status="WAITING_MANUAL", manual_pending=pending)
             self._emit("step_end", step=self.step, round=t["round"], runner=name, model=model,
                        status="WAITING_MANUAL", duration_sec=result.duration_sec)
@@ -647,6 +753,8 @@ class Engine:
                        model=event["requested_model"], status=f"FAIL ({why})",
                        duration_sec=event["duration_sec"])
             return self._pause(why, text[-500:])
+        # 等待实施或审查返回期间，原驳回凭证可能失效。
+        base = review_prep.review_base(self)
         if self.step == "IMPLEMENT":
             if tree == t["last_checked_tree"]:
                 s["post"] = None
@@ -662,21 +770,70 @@ class Engine:
                        model=event["requested_model"], status="OK",
                        duration_sec=event["duration_sec"])
             return self._run("TEST")
-        decision, summary = verdict(path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "")
-        event.update(verdict=decision, summary=summary)
+        if event.get("review_mode") == "incremental":
+            if not base or base[:2] != (event.get("review_base_tree"), event.get("review_base_seq")):
+                raise Blocked(R.REVIEW_BLOCKED, "增量审查基准已变化，裁决作废")
+        if event.get("delivery_mode") == "on_demand":
+            review_prep.verify_review_patch(self, event)
+            if event["tree"] != tree or not self.snap.tree_exists(t["tree_pre"]):
+                raise Blocked(R.REVIEW_BLOCKED, "按需审查快照缺失或版本不一致")
+        try:
+            with path.open("rb") as stream:
+                if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raw_bytes = stream.read()
+                    review_saved = True
+                else:
+                    raw_bytes = b""
+                    review_saved = False
+        except (FileNotFoundError, IsADirectoryError):
+            raw_bytes = b""
+            review_saved = False
+        except PermissionError:
+            # Windows 上打开目录报 PermissionError，仅目录视为未保存，其他权限错误不吞掉。
+            if path.is_dir():
+                raw_bytes = b""
+                review_saved = False
+            else:
+                raise
+        text = raw_bytes.decode("utf-8", errors="replace")
+        decision, summary = verdict(text)
+        cov_status = coverage(text) if decision is not None else "missing"
+        review_mode = event.get("review_mode") or "full"
+        original_decision = decision
+        coverage_block_reason = None
+        if decision == "PASS":
+            if cov_status == "missing":
+                if review_mode == "incremental" or event.get("folded_files") or event.get("delivery_mode") == "on_demand":
+                    decision = "BLOCKED"
+                    coverage_block_reason = "增量、折叠或按需审查 PASS 缺少 COVERAGE: FULL 覆盖声明"
+            elif cov_status != "full":
+                decision = "BLOCKED"
+                coverage_block_reason = f"审查 PASS 的覆盖声明无效（{cov_status}）"
+        event.update(verdict=decision, summary=summary, review_saved=review_saved)
+        if review_saved:
+            event["output_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        if original_decision in ("PASS", "REJECT"):
+            if cov_status == "full":
+                event["coverage"] = "FULL"
+            elif cov_status != "missing":
+                event["coverage"] = cov_status.upper()
+        if coverage_block_reason:
+            event["raw_verdict"] = original_decision
         t["review_seq"] = event["seq"]
-        if path.exists():
+        if review_saved:
             t["last_review"] = post["output"]
         s["post"] = None
         if decision == "PASS":
             current = self._tree()
             self._check_review(current)
             self._scope(current)
+            t.pop("force_full_review_tree", None)
             self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                        model=event["requested_model"], status="PASS",
                        duration_sec=event["duration_sec"])
             return self._done(current, summary)
         if decision == "REJECT":
+            t.pop("force_full_review_tree", None)
             self.snap.pin(self.key + "_rejected", tree)
             t.update(last_rejected_tree=tree, last_rejected_seq=event["seq"])
             self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
@@ -685,14 +842,14 @@ class Engine:
             return self._retry(event, R.REVIEW_REJECTED)
         why = R.REVIEW_BLOCKED if decision == "BLOCKED" else R.PARSE_FAILED
         event["failure_class"] = why
+        detail = coverage_block_reason or summary or "没有有效的终止裁决"
         self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                    model=event["requested_model"], status=decision or "PARSE_FAILED",
                    duration_sec=event["duration_sec"],
-                   summary=summary if decision == "BLOCKED" else None)
-        if (decision == "BLOCKED" and self.config["runners"][event["runner"]]["type"] == "subprocess"
+                   summary=detail if decision == "BLOCKED" else None)
+        if (original_decision == "BLOCKED" and self.config["runners"][event["runner"]]["type"] == "subprocess"
                 and t.get("retry_evidence_tree") != tree
-                and path.read_text(encoding="utf-8", errors="replace").rstrip().splitlines()[-3:-2]
-                == ["EVIDENCE: REGRESSION"]):
+                and text.rstrip().splitlines()[-3:-2] == ["EVIDENCE: REGRESSION"]):
             spec_paths = self.specs[self.key].get("regression_tests")
             paths = spec_paths or [
                 p for p, flag in self.snap.changes(t["tree_pre"], tree).items()
@@ -703,7 +860,7 @@ class Engine:
                     base_tree, base_kind, base_review_seq = t["tree_pre"], "task_start", None
                 else:
                     try:
-                        base_tree, base_kind, base_review_seq = self._select_control_baseline(tree, paths)
+                        base_tree, base_kind, base_review_seq = regression.select_control_baseline(self, tree, paths)
                     except ValueError as exc:
                         self._emit("note", text=f"跳过自动补测：{exc}，已保留当前测试凭证")
                         return self._pause(why, f"{summary or '缺少回归对照'}（{exc}）")
@@ -714,139 +871,23 @@ class Engine:
                 t.update(retry_evidence_tree=tree, retry_tests=paths,
                          retry_base_tree=base_tree, retry_base_kind=base_kind,
                          retry_base_review_seq=base_review_seq)
-                base_note = self._baseline_label(base_kind, base_review_seq)
+                base_note = regression.baseline_label(base_kind, base_review_seq)
                 self._emit("note", text=f"自动补测：审查请求回归对照证据（基准：{base_note}）")
                 return self._run("TEST")
-        self._pause(why, summary or "没有有效的终止裁决")
+        self._pause(why, detail)
 
-    def _impl_changes(self, before, after, test_paths):
-        """启发式筛出实现层变更：排除测试目录、显式对照测试及生成文件。"""
-        excluded = set(test_paths)
-        generated = self.cfg["generated_files"]
-        return {
-            p: flag for p, flag in self.snap.changes(before, after).items()
-            if p not in excluded and not p.startswith("tests/")
-            and not any(matches(rule, p) for rule in generated)
-        }
+    _baseline_label = staticmethod(regression.baseline_label)
 
     def _find_last_rejected(self):
-        t = self.task
-        if t.get("last_rejected_tree"):
-            return t["last_rejected_tree"], t.get("last_rejected_seq")
-        # 兼容旧运行状态：仅在最近一次回滚之后的当前任务周期内查找驳回快照。
-        for event in reversed(t["history"]):
-            if event["step"] == "ROLLBACK":
-                break
-            if event["step"] == "REVIEW" and event.get("verdict") == "REJECT" and event.get("tree"):
-                return event["tree"], event.get("seq")
-        return None, None
-
-    @staticmethod
-    def _baseline_label(base_kind, base_review_seq=None):
-        if base_kind == "previous_reject":
-            return (f"上次驳回快照 #{base_review_seq}"
-                    if base_review_seq is not None else "上次驳回快照")
-        return "任务起点快照"
-
-    def _select_control_baseline(self, tree, paths):
-        t = self.task
-        start_impl = self._impl_changes(t["tree_pre"], tree, paths)
-        if any(flag != "A" for flag in start_impl.values()):
-            return t["tree_pre"], "task_start", None
-        return self._rejected_baseline(tree, paths)
-
-    def _rejected_baseline(self, tree, paths):
-        prev_tree, prev_seq = self._find_last_rejected()
-        if not prev_tree:
-            return None, None, None
-        if not self.snap.tree_exists(prev_tree):
-            raise ValueError(f"上一轮驳回快照已不存在：{prev_tree}")
-        if self._impl_changes(prev_tree, tree, paths):
-            return prev_tree, "previous_reject", prev_seq
-        return None, None, None
-
-    def _control(self, event, test, prefix, tree, paths, base_tree,
-                 base_kind="task_start", base_review_seq=None):
-        t = self.task
-        # 测试文件归属仍按任务起点校验，避免首轮新增测试、次轮仅改实现时误判。
-        changed = self.snap.changes(t["tree_pre"], tree)
-        if any(changed.get(p) not in ("A", "M") for p in paths):
-            raise ValueError("对照要求指定的测试文件均为本任务新增或修改")
-        if not self.snap.tree_exists(base_tree):
-            raise ValueError(f"对照基准快照已不存在：{base_tree}")
-        log = prefix + "_control.log"
-        # 按实际对照基准与候选版本的差异对称同步整个 tests/（含新增、修改、删除、改名及恢复原状），
-        # 保证对照副本的测试与夹具环境与候选版本完全一致，实现层仍保持 base_tree。
-        sync_paths = list(paths)
-        seen_sync = set(sync_paths)
-        remove = []
-        for p, flag in sorted(self.snap.changes(base_tree, tree).items()):
-            if not p.startswith("tests/"):
-                continue
-            if flag == "D":
-                remove.append(p)
-            elif p not in seen_sync:
-                sync_paths.append(p)
-                seen_sync.add(p)
-        with TemporaryDirectory(prefix="wb-control-") as tmp:
-            workspace, control_tree = self.snap.regression_copy(
-                base_tree, tree, sync_paths, Path(tmp), remove=remove,
-            )
-            self._begin(event)
-            self._emit("step_start", step="CONTROL", round=t["round"], suite="regression")
-            try:
-                code, duration = run_test(test["argv"], workspace, self.cfg["test_timeout_sec"],
-                                          self.folder / log)
-            except (OSError, subprocess.SubprocessError) as exc:
-                event.update(result="FAILED", failure_class=R.INTERRUPTED)
-                self._pause(R.INTERRUPTED, f"对照进程状态未确认 {exc}")
-                return False
-            self.s["in_flight"] = None
-            event["duration_sec"] += duration
-            test["control"] = dict(base=base_tree, base_kind=base_kind,
-                                   base_review_seq=base_review_seq, tree=control_tree,
-                                   files=paths, synced_files=sync_paths, removed_files=remove,
-                                   candidate=tree, code=code, duration_sec=duration, log=log)
-        if self._tree() != tree:
-            self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
-                       status="MUTATED", duration_sec=duration)
-            raise Blocked(R.TEST_MUTATED, "对照测试期间工作区变化，须重新测试")
-        output = (self.folder / log).read_text(encoding="utf-8", errors="replace")
-        # 超时、加载失败和混杂的环境错误不能作为回归证据。
-        failed = re.search(r"^FAILED \(failures=\d+(?:, skipped=\d+)?\)$", output, re.M)
-        assertion = re.search(r"^AssertionError(?::.*)?$", output, re.M)
-        if code != 1 or not (failed or (assertion and "Traceback (most recent call last)" in output
-                                         and not re.search(r"^ERROR: |^FAILED \(", output, re.M))):
-            outcome = "TIMEOUT" if code == "timeout" else ("NOT_REPRODUCED" if code == 0 else "INCONCLUSIVE")
-            test["control"]["outcome"] = outcome
-            self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
-                       status=outcome, duration_sec=duration)
-            # 已有文件也可能在本任务才新增接口，起点加载新版测试时可能在断言前报错。
-            if (base_kind == "task_start" and code == 1 and outcome == "INCONCLUSIVE"
-                    and not self.specs[self.key].get("regression_tests")):
-                try:
-                    previous, kind, seq = self._rejected_baseline(tree, paths)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}；且{exc}"
-                    ) from exc
-                if previous and previous != base_tree:
-                    t.update(retry_base_tree=previous, retry_base_kind=kind, retry_base_review_seq=seq)
-                    self.save()
-                    self._emit("note", text=f"任务起点对照无法判定（见 {log}），改用{self._baseline_label(kind, seq)}")
-                    return self._control(event, test, prefix + "_reject", tree, paths, previous, kind, seq)
-            raise ValueError(f"旧代码未复现明确的断言失败，退出码 {code}，见 {log}")
-        test["control"]["outcome"] = "OK"
-        event["result"] = "OK"
-        self._emit("step_end", step="CONTROL", round=t["round"], suite="regression",
-                   status="OK", duration_sec=duration)
-        return True
+        return regression.find_last_rejected(self.task)
 
     def _tests(self, final):
         target = self.s["final"] if final else self.task
         if final:
             target["tree"] = None
+            self.s.pop("delivery", None)
         else:
+            review_prep.review_base(self)
             target.update(tested_tree=None, evidence=[])
         self.save()
         before = self._tree()
@@ -908,8 +949,28 @@ class Engine:
             current = self._tree()
             if current != self.base_final:
                 return self._final_failed(current, "最终确认时工作区已变化")
+            result_file = self.s.get("result_file")
+            if result_file is not None:
+                try:
+                    raw = self.snap.read_blob(current, result_file, max_bytes=report.RESULT_MAX_BYTES)
+                    payload = report.parse_strict_json_object(raw)
+                except (ValueError, subprocess.CalledProcessError) as exc:
+                    event["result"] = "FAILED"
+                    event["failure_class"] = R.FINAL_FAILED
+                    self._emit("step_end", step="FINAL", round=None, suite="result",
+                               status="FAIL", duration_sec=0)
+                    return self._final_failed(current, f"结果交付校验失败：{exc}")
+                self.s["delivery"] = {
+                    "result_file": result_file,
+                    "final_tree": current,
+                    "payload": payload,
+                }
+            else:
+                self.s.pop("delivery", None)
             target["tree"] = current
             return self._finish("DONE")
+        # 全部测试套件通过后清理旧 failed_log 引用（保留历史事件与日志文件），避免后续驳回返工带入失效失败日志。
+        target.pop("failed_log", None)
         spec_paths = self.specs[self.key].get("regression_tests")
         paths = spec_paths
         base_tree, base_kind, base_review_seq = target["tree_pre"], "task_start", None
@@ -921,7 +982,7 @@ class Engine:
                 base_review_seq = target.get("retry_base_review_seq")
             else:
                 try:
-                    base_tree, base_kind, base_review_seq = self._select_control_baseline(before, paths)
+                    base_tree, base_kind, base_review_seq = regression.select_control_baseline(self, before, paths)
                 except ValueError as exc:
                     event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
                     return self._pause(R.REVIEW_BLOCKED, f"回归对照未通过：{exc}")
@@ -931,12 +992,13 @@ class Engine:
                 target.update(retry_base_tree=base_tree, retry_base_kind=base_kind,
                               retry_base_review_seq=base_review_seq)
                 self.save()
-                base_note = self._baseline_label(base_kind, base_review_seq)
+                base_note = regression.baseline_label(base_kind, base_review_seq)
                 self._emit("note", text=f"恢复补测基准：{base_note}")
         if paths:
             try:
-                if not self._control(event, test, prefix, before, paths,
-                                     base_tree, base_kind, base_review_seq):
+                if not regression.run_control(self, event, test, prefix, before, paths,
+                                              base_tree, base_kind, base_review_seq,
+                                              run_test_fn=run_test):
                     return
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)

@@ -72,7 +72,10 @@ print('VERDICT: REJECT\\nSUMMARY: ignored',file=sys.stderr)
         self.assertEqual(result.status, "FAILED")
         self.assertIn("timeout", result.error)
 
-    @unittest.skipUnless(os.name == "nt" and shutil.which("codex"), "需 Windows 和本机 Codex CLI")
+    @unittest.skipUnless(
+        os.environ.get("WB_RUN_SLOW") == "1" and os.name == "nt" and shutil.which("codex"),
+        "慢速真实 CLI 用例，需设 WB_RUN_SLOW=1 且在 Windows 上安装本机 Codex CLI",
+    )
     def test_codex_exec_sandbox_permissions(self):
         """真实 CLI 执行临时仓库命令，模型端仅用本机回环服务，不需要登录。"""
         # 与其他临时仓库用例一致，隔离宿主 Git 配置和用户身份。
@@ -353,3 +356,90 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
         self.assertIn("超过上限 16 字节", res.error)
         self.assertFalse(marker.exists())
         self.assertFalse(out.exists())
+
+    def test_agy_prompt_limit_counts_escaped_stream_json_and_boundary(self):
+        marker = self.base / "spawned.flag"
+        captured = self.base / "stdin_bytes.bin"
+        program = self.base / "echo_agy.py"
+        program.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+            "raw = sys.stdin.buffer.read()\n"
+            f"Path({str(captured)!r}).write_bytes(raw)\n"
+            'print(json.dumps({"event": "init", "init": {"model": "gemini-4-neon-medium"}}))\n'
+            'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}))\n',
+            encoding="utf-8",
+        )
+        # 包含换行、引号、反斜杠与中文，确保 JSON 转义和封装开销大于原始 UTF-8 字节数
+        text = '中文"引号"\\斜杠\n' * 10
+        expected_wire = (json.dumps({"event": "user", "message": {"content": text}},
+                                    ensure_ascii=False) + "\n").encode("utf-8")
+        raw_len = len(text.encode("utf-8"))
+        wire_len = len(expected_wire)
+        self.assertGreater(wire_len, raw_len)
+
+        cfg = load_config(home=self.wb_home)["runners"]["agy_cli"]
+        cfg["cmd"] = [sys.executable, str(program), "{model_args}", "{step_args}"]
+
+        # 上限位于原始 UTF-8 长度与最终 stream-json 长度之间（恰好少 1 字节）：必须拦截且不得启动子进程
+        cfg["prompt_max_bytes"] = wire_len - 1
+        out_over = self.base / "agy_over.md"
+        res_over = SubprocessRunner(cfg).run(text, self.workspace, out_over,
+                                             "gemini-4-neon-medium", 10, "IMPLEMENT")
+        self.assertEqual(res_over.status, "FAILED")
+        self.assertIn(f"{wire_len} 字节超过上限 {wire_len - 1} 字节", res_over.error)
+        self.assertFalse(marker.exists())
+        self.assertFalse(out_over.exists())
+
+        # 上限恰好等于最终 stream-json 字节数：允许启动且 stdin 仅封装一次
+        cfg["prompt_max_bytes"] = wire_len
+        out_exact = self.base / "agy_exact.md"
+        res_exact = SubprocessRunner(cfg).run(text, self.workspace, out_exact,
+                                              "gemini-4-neon-medium", 10, "IMPLEMENT")
+        self.assertEqual(res_exact.status, "OK", res_exact.error)
+        self.assertTrue(marker.exists())
+        self.assertEqual(captured.read_bytes(), expected_wire)
+        self.assertEqual(json.loads(captured.read_bytes().decode("utf-8"))["message"]["content"], text)
+
+        # 其他协议维持原始 UTF-8 字节口径：等于原始长度允许，少 1 字节拦截
+        marker_codex = self.base / "codex_spawned.flag"
+        codex_prog = self.base / "echo_codex.py"
+        codex_prog.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker_codex)!r}).write_text('ran', encoding='utf-8')\n"
+            "data = sys.stdin.buffer.read()\n"
+            "Path(sys.argv[1]).write_bytes(data)\n",
+            encoding="utf-8",
+        )
+        codex_cfg = dict(
+            protocol="codex", type="subprocess",
+            cmd=[sys.executable, str(codex_prog), "{final_file}"],
+            model_args=[], output_mode="final_file",
+            step_args={"implement": [], "review": []},
+            prompt_max_bytes=raw_len,
+        )
+        out_codex_ok = self.base / "codex_exact.md"
+        res_codex_ok = SubprocessRunner(codex_cfg).run(text, self.workspace, out_codex_ok,
+                                                       "", 10, "IMPLEMENT")
+        self.assertEqual(res_codex_ok.status, "OK", res_codex_ok.error)
+        self.assertEqual(out_codex_ok.read_bytes(), text.encode("utf-8"))
+
+        marker_codex.unlink()
+        codex_cfg["prompt_max_bytes"] = raw_len - 1
+        out_codex_over = self.base / "codex_over.md"
+        res_codex_over = SubprocessRunner(codex_cfg).run(text, self.workspace, out_codex_over,
+                                                         "", 10, "IMPLEMENT")
+        self.assertEqual(res_codex_over.status, "FAILED")
+        self.assertIn(f"{raw_len} 字节超过上限 {raw_len - 1} 字节", res_codex_over.error)
+        self.assertFalse(marker_codex.exists())
+
+    def test_verdict_preserves_last_two_lines_with_coverage_and_regression(self):
+        self.assertEqual(verdict("正文\nCOVERAGE: FULL\nVERDICT: PASS\nSUMMARY: 全部核实"),
+                         ("PASS", "全部核实"))
+        self.assertEqual(verdict("正文\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 有问题"),
+                         ("REJECT", "有问题"))
+        self.assertEqual(verdict("正文\nEVIDENCE: REGRESSION\nVERDICT: BLOCKED\nSUMMARY: 缺对照"),
+                         ("BLOCKED", "缺对照"))
+        self.assertEqual(verdict("VERDICT: PASS\nCOVERAGE: FULL\nSUMMARY: 位置错"), (None, None))

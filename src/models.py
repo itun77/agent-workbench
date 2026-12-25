@@ -96,3 +96,4 @@ class Plan:
     global_constraints: tuple[str, ...]
     tasks: tuple[Task, ...]
     design_doc: str | None = None
+    result_file: str | None = None

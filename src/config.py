@@ -42,6 +42,28 @@ def _relative(value, pattern=False):
                  and not PureWindowsPath(p).is_reserved() for p in parts), f"非法路径组件 {value}")
 
 
+def validate_result_file(value: str) -> str:
+    """校验声明的交付结果文件路径：仅限规范 POSIX .json 相对路径，拒绝通配及敏感名称。"""
+    _require(isinstance(value, str) and bool(value) and value == value.strip(), f"非法结果文件路径 {value!r}")
+    _relative(value)
+    _require(not any(ch in value for ch in "*?[]"), f"结果文件路径不允许通配符 {value!r}")
+    parts = value.split("/")
+    filename = parts[-1]
+    _require(filename.endswith(".json") and len(filename) > len(".json"),
+             f"结果文件路径必须以 .json 结尾 {value!r}")
+    for part in parts:
+        seg = part.casefold()
+        stem = seg[:-5] if seg.endswith(".json") else seg
+        _require(
+            not seg.startswith(".env")
+            and "credential" not in seg
+            and stem not in ("secret", "secrets", ".secret", ".secrets")
+            and not seg.startswith(("secret.", "secrets.", "secret_", "secrets_", "secret-", "secrets-")),
+            f"结果文件路径不允许敏感或凭据名称 {value!r}",
+        )
+    return value
+
+
 def matches(pattern: str, path: str) -> bool:
     pieces = re.split(r"(\*\*/|\*\*|\*)", pattern)
     tokens = {"**/": r"(?:.*/)?", "**": ".*", "*": "[^/]*"}
@@ -239,6 +261,9 @@ def parse_tasks(data: dict, project: Project) -> Plan:
     _require(data["project"] == project.name, "项目不匹配")
     if "design_doc" in data:
         _relative(data["design_doc"])
+    result_file = data.get("result_file")
+    if result_file is not None:
+        validate_result_file(result_file)
     tasks = []
     ids = set()
     for raw in data["tasks"]:
@@ -263,8 +288,11 @@ def parse_tasks(data: dict, project: Project) -> Plan:
                      f"对照测试文件不在任务范围内 {path}")
         tasks.append(Task(ident, raw["title"], raw["goal"], tuple(raw["allowed_files"]),
                           tuple(raw["acceptance"]), suite, tuple(args), tuple(regression)))
+    if result_file is not None:
+        _require(any(result_file in task.allowed_files for task in tasks),
+                 f"结果文件必须逐字列在某一任务的 allowed_files 中 {result_file}")
     return Plan(project.name, data["title"], tuple(data["global_constraints"]), tuple(tasks),
-                data.get("design_doc"))
+                data.get("design_doc"), result_file)
 
 
 def validate_tasks(path: Path, root: Path = ENGINE_ROOT, home: Path | None = None) -> tuple[Project, Plan]:

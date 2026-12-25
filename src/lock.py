@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import json
 import os
 import re
@@ -7,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .config import resolve_home
+from .config import checked_path, resolve_home
 
 if os.name == "nt":
     import msvcrt
@@ -45,6 +46,30 @@ def file_lock(path: Path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def request_key_hash(project: str, request_id: str) -> str:
+    """按项目名与外部请求编号生成稳定且区分大小写的哈希键，避免路径注入与大小写文件系统冲突。"""
+    return hashlib.sha256(f"{project}\0{request_id}".encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def request_lock(home: Path | None, project: str, request_id: str):
+    """按 (project, request_id) 获取非阻塞文件锁，覆盖绑定检查到首次状态发布，不与 history_lock 嵌套。"""
+    data_home = resolve_home(home)
+    requests_dir = checked_path(data_home, "requests")
+    if requests_dir.exists():
+        if not requests_dir.is_dir():
+            raise ValueError(f"请求目录不是目录 {requests_dir}")
+    else:
+        requests_dir.mkdir(parents=True, exist_ok=True)
+    key_hash = request_key_hash(project, request_id)
+    lock_path = checked_path(data_home, f"requests/{key_hash}.lock")
+    if lock_path.exists() and not lock_path.is_file():
+        raise ValueError(f"请求锁路径不是普通文件 {lock_path}")
+    binding_path = checked_path(data_home, f"requests/{key_hash}.json")
+    with file_lock(lock_path):
+        yield binding_path
 
 
 @contextmanager

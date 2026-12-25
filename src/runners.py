@@ -51,6 +51,14 @@ def prompt_limit(backend):
     return None
 
 
+def encode_prompt(prompt: str, backend: dict) -> bytes:
+    """按执行器协议序列化实际送往子进程的 UTF-8 字节，保证预算与发送口径一致。"""
+    if backend.get("protocol") == "agy":
+        return (json.dumps({"event": "user", "message": {"content": prompt}},
+                           ensure_ascii=False) + "\n").encode("utf-8")
+    return prompt.encode("utf-8")
+
+
 @dataclass
 class RunResult:
     status: Literal["OK", "FAILED", "WAITING_MANUAL"]
@@ -83,14 +91,48 @@ def route(config, overrides, role, runner=None, model=None):
     return {"runner": name, "model": model}
 
 
+_COVERAGE_LINE_RE = re.compile(r"^[ \t]*COVERAGE:[ \t]*(.*?)[ \t]*$")
+_COVERAGE_FULL_RE = re.compile(r"COVERAGE:[ \t]*FULL[ \t]*")
+
+
+def _review_lines(text):
+    # 原始字节用于回执摘要，解析裁决和覆盖声明时统一按三种换行边界拆分。
+    clean = ANSI.sub("", text).removeprefix("\ufeff").replace("\r\n", "\n")
+    return clean.replace("\r", "\n").rstrip().split("\n")
+
+
 def verdict(text):
-    lines = ANSI.sub("", text).replace("\r\n", "\n").rstrip().split("\n")
+    lines = _review_lines(text)
     if len(lines) >= 2:
         decision = re.fullmatch(r"VERDICT:[ \t]*(PASS|REJECT|BLOCKED)[ \t]*", lines[-2])
         summary = re.fullmatch(r"SUMMARY:[ \t]*(\S[^\r\n]*)", lines[-1])
         if decision and summary:
             return decision[1], summary[1]
     return None, None
+
+
+def coverage(text):
+    """解析独立覆盖声明行 COVERAGE: FULL（须紧邻 PASS/REJECT 的 VERDICT 之前且唯一）。"""
+    lines = _review_lines(text)
+    if len(lines) < 2:
+        return "missing"
+    decision = re.fullmatch(r"VERDICT:[ \t]*(PASS|REJECT|BLOCKED)[ \t]*", lines[-2])
+    summary = re.fullmatch(r"SUMMARY:[ \t]*(\S[^\r\n]*)", lines[-1])
+    if not (decision and summary):
+        return "missing"
+    found = [(i, m.group(1)) for i, line in enumerate(lines)
+             if (m := _COVERAGE_LINE_RE.match(line))]
+    if not found:
+        return "missing"
+    if len(found) > 1:
+        values = {val for _, val in found}
+        return "conflict" if len(values) > 1 else "duplicate"
+    idx, _ = found[0]
+    if decision[1] not in ("PASS", "REJECT") or idx != len(lines) - 3:
+        return "misplaced"
+    if not _COVERAGE_FULL_RE.fullmatch(lines[idx]):
+        return "incomplete"
+    return "full"
 
 
 def stop_tree(proc, diagnostics):
@@ -212,14 +254,14 @@ class SubprocessRunner:
         start = time.monotonic()
         if output_file.exists():
             raise FileExistsError(output_file)
+        # 发送前按最终协议字节串计量，直接写入 stdin，避免重复封装导致字节超限或协议失真。
+        payload = encode_prompt(prompt, self.config)
         limit = prompt_limit(self.config)
-        size = len(prompt.encode("utf-8"))
+        size = len(payload)
         if limit is not None and size > limit:
             return RunResult("FAILED", None, output_file, time.monotonic() - start,
                              f"提示词 {size} 字节超过上限 {limit} 字节")
         protocol = self.config.get("protocol")
-        if protocol == "agy":
-            prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         separate = protocol == "agy" or self.config["output_mode"] == "final_file"
         stdout = output_file.with_suffix(".stdout.log") if separate else output_file
         diagnostics = output_file.with_suffix(".stderr.log")
@@ -235,7 +277,7 @@ class SubprocessRunner:
             source = stack.enter_context(tempfile.TemporaryFile())
             out = stack.enter_context(stdout.open("xb"))
             err = stack.enter_context(diagnostics.open("xb"))
-            source.write(prompt.encode("utf-8"))
+            source.write(payload)
             source.seek(0)
             try:
                 argv = self.command(step, model, output_file, extra)

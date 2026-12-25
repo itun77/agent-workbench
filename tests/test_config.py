@@ -178,3 +178,63 @@ review = {runner = "codex_cli", model = "custom-model"}
                 f"[runners.agy_cli]\n{bad}\n", encoding="utf-8")
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 load_config(self.engine, home=self.home)
+
+    def test_result_file_validation(self):
+        base_allowed = list(self.sample["tasks"][0]["allowed_files"])
+        t = dict(self.sample["tasks"][0], allowed_files=[*base_allowed, "out/result.json"])
+        plan = parse_tasks(dict(self.sample, result_file="out/result.json", tasks=[t]), self.project)
+        self.assertEqual(plan.result_file, "out/result.json")
+
+        # 仅通配匹配 allowed_files 不满足逐字声明要求
+        wildcard_task = dict(self.sample["tasks"][0], allowed_files=[*base_allowed, "out/*.json"])
+        with self.assertRaises(ValueError):
+            parse_tasks(dict(self.sample, result_file="out/result.json", tasks=[wildcard_task]), self.project)
+
+        bad_paths = [
+            "",
+            " out/result.json",
+            "out/result.json ",
+            "out/result.txt",
+            ".json",
+            "out/.json",
+            "/out/result.json",
+            "out/result.json/",
+            "out//result.json",
+            r"out\result.json",
+            "C:/out/result.json",
+            "../result.json",
+            "out/../result.json",
+            "out/./result.json",
+            "out/*.json",
+            "out/res?.json",
+            "out/res[1].json",
+            ".git/result.json",
+            ".env.json",
+            ".env.local.json",
+            ".env/result.json",
+            "credentials.json",
+            "config/credentials_dev.json",
+            "credentials/result.json",
+            "secrets.json",
+            "secret_keys.json",
+            "secrets/output.json",
+        ]
+        for bad in bad_paths:
+            with self.subTest(result_file=bad), self.assertRaises(ValueError):
+                t_bad = dict(self.sample["tasks"][0], allowed_files=[bad])
+                parse_tasks(dict(self.sample, result_file=bad, tasks=[t_bad]), self.project)
+
+    def test_plan_skill_contract_and_schema_coverage(self):
+        schema = json.loads((ENGINE_ROOT / "schema/tasks.v1.schema.json").read_bytes())
+        top_props = set(schema["properties"].keys())
+        task_props = set(schema["properties"]["tasks"]["items"]["properties"].keys())
+        all_schema_fields = top_props | task_props
+
+        guide = (ENGINE_ROOT / "prompts/plan_skill.md").read_text(encoding="utf-8")
+        for field in ("allowed_files", "regression_tests", "design_doc", "result_file"):
+            self.assertIn(field, all_schema_fields)
+            self.assertIn(field, guide)
+
+        skill_shell = (ENGINE_ROOT / "skill/plan-orchestrator/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("wb skill", skill_shell)
+        self.assertIn("wb schema", skill_shell)
