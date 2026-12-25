@@ -1,5 +1,7 @@
+import atexit
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,35 @@ from unittest.mock import patch
 from src.git_ops import AUTO_FOLD_MIN_BYTES, Repository, Snapshots, child_env
 from src.models import Blocked
 
+_TEMPLATE_DIR: tempfile.TemporaryDirectory | None = None
+_TEMPLATE_REPO: Path | None = None
+
+
+def _template_repo() -> Path:
+    """每个测试进程仅初始化一次空白合成仓库，各用例通过 copytree 获得独立副本。"""
+    global _TEMPLATE_DIR, _TEMPLATE_REPO
+    if _TEMPLATE_REPO is None or not _TEMPLATE_REPO.exists():
+        _TEMPLATE_DIR = tempfile.TemporaryDirectory(prefix="wb-git-fixture-", ignore_cleanup_errors=True)
+        atexit.register(_TEMPLATE_DIR.cleanup)
+        root = Path(_TEMPLATE_DIR.name) / "repo"
+        root.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (
+            ("init", "-q"),
+            ("config", "user.name", "WB test"),
+            ("config", "user.email", "test@example.invalid"),
+            ("config", "core.autocrlf", "false"),
+        ):
+            subprocess.check_output(["git", "-C", str(root), *args], env=env)
+        (root / ".gitignore").write_bytes(b"*.local\n")
+        (root / "a.txt").write_bytes(b"base\n")
+        (root / "中文.txt").write_bytes("initial\n".encode())
+        subprocess.check_output(["git", "-C", str(root), "add", "-A"], env=env)
+        subprocess.check_output(["git", "-C", str(root), "commit", "-qm", "synthetic fixture"], env=env)
+        _TEMPLATE_REPO = root
+    return _TEMPLATE_REPO
+
 
 class GitFixture(unittest.TestCase):
     def setUp(self):
@@ -17,7 +48,6 @@ class GitFixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
         self.root = self.base / "临时 project"
-        self.root.mkdir()
         self.run = self.base / "runs" / "20260101-001"
         self.run.mkdir(parents=True)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -25,14 +55,7 @@ class GitFixture(unittest.TestCase):
         env = patch.dict(os.environ, clean, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        self.git("init", "-q")
-        self.git("config", "user.name", "WB test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "core.autocrlf", "false")
-        self.put(".gitignore", "*.local\n")
-        self.put("a.txt", "base\n")
-        self.put("中文.txt", "initial\n")
-        self.commit()
+        shutil.copytree(_template_repo(), self.root)
 
     def put(self, name, value):
         p = self.root / name
@@ -467,3 +490,63 @@ class SnapshotTests(GitFixture):
         self.assertIn(b"unrelated.json", folded_stat)
         self.assertNotIn(b"old.py", folded_stat)
         self.assertEqual([m["path"] for m in meta], ["unrelated.json"])
+
+    def test_baseline_and_snapshot_caches_invalidate_on_real_changes(self):
+        start = self.snapshots()
+        self.assertIsNotNone(self.baseline.branch)
+
+        # 索引未变化时重复 baseline() 应跳过 ls-files，且修改索引或切换 detached HEAD 仍能检出
+        calls = []
+        real_repo_git = self.repo.git
+
+        def spy_repo_git(*args, **kwargs):
+            calls.append(args[0] if args else "")
+            return real_repo_git(*args, **kwargs)
+
+        with patch.object(self.repo, "git", side_effect=spy_repo_git):
+            self.assertEqual(self.repo.baseline(), self.baseline)
+            self.assertNotIn("ls-files", calls)
+            self.put("a.txt", "staged-edit\n")
+            self.git("add", "a.txt")
+            calls.clear()
+            with self.assertRaisesRegex(Blocked, "index_changed"):
+                self.repo.check(self.baseline)
+            self.assertIn("ls-files", calls)
+
+        self.git("reset", "--hard", "-q")
+        self.git("checkout", "--detach", "-q", "HEAD")
+        detached = self.repo.baseline()
+        self.assertIsNone(detached.branch)
+        self.assertEqual(detached.head, self.baseline.head)
+        with self.assertRaisesRegex(Blocked, "head_moved"):
+            self.repo.check(self.baseline)
+
+        # 工作区无变更时重复 snapshot() 应跳过 add/write-tree；改动或外部改写 tmp.index 立即失效
+        snap_calls = []
+        real_snap_git = self.snap._git
+
+        def spy_snap_git(*args, **kwargs):
+            snap_calls.append(args[0] if args else "")
+            return real_snap_git(*args, **kwargs)
+
+        with patch.object(self.snap, "_git", side_effect=spy_snap_git):
+            self.assertEqual(self.snap.snapshot(), start)
+            self.assertEqual(snap_calls, ["ls-files"])
+            snap_calls.clear()
+            self.put("a.txt", "mutated\n")
+            changed = self.snap.snapshot()
+            self.assertNotEqual(changed, start)
+            self.assertIn("add", snap_calls)
+            self.assertIn("write-tree", snap_calls)
+
+        # 外部重置 tmp.index 即使工作区无变化也须重算
+        self.repo.git("read-tree", start, index=self.snap.index)
+        self.assertEqual(self.snap.snapshot(), changed)
+
+        # changes() 缓存返回独立字典副本，且对不存在的 tree 仍报错
+        first = self.snap.changes(start, changed)
+        self.assertEqual(first, {"a.txt": "M"})
+        first["fake.txt"] = "A"
+        self.assertEqual(self.snap.changes(start, changed), {"a.txt": "M"})
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.snap.changes("0" * 40, "0" * 40)

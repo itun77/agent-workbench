@@ -42,23 +42,47 @@ def _prefix_conflicts(paths):
     return conflicts
 
 
+# 索引文件超过该大小时跳过进程内字节摘要缓存，直接交由 Git 读取。
+_INDEX_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_VERIFIED_GIT_PATHS: set[str] = set()
+
+
+def _file_digest(path: Path) -> str | None:
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _INDEX_CACHE_MAX_BYTES:
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 class Repository:
     def __init__(self, workspace: Path):
         self.root = workspace.resolve(strict=True)
-        version = self.git("--version")
-        pair = re.search(rb"git version (\d+)\.(\d+)", version)
-        if not pair or tuple(map(int, pair.groups())) < (2, 25):
-            raise ValueError("要求 Git 2.25 或更高版本")
-        if self._path("--show-toplevel") != self.root:
+        git_bin = shutil.which("git")
+        if git_bin is None or git_bin not in _VERIFIED_GIT_PATHS:
+            version = self.git("--version")
+            pair = re.search(rb"git version (\d+)\.(\d+)", version)
+            if not pair or tuple(map(int, pair.groups())) < (2, 25):
+                raise ValueError("要求 Git 2.25 或更高版本")
+            if git_bin is not None:
+                _VERIFIED_GIT_PATHS.add(git_bin)
+        info = self.git("rev-parse", "--show-toplevel", "--git-common-dir",
+                        "--git-path", "index", "--absolute-git-dir", "HEAD^{commit}")
+        lines = info.splitlines()
+        if len(lines) != 5:
+            raise ValueError("无法解析仓库路径信息")
+        toplevel, self.common_dir, self.index, git_dir = (
+            (self.root / os.fsdecode(item)).resolve() for item in lines[:4]
+        )
+        if toplevel != self.root:
             raise ValueError("工作区必须是仓库顶层")
-        self.common_dir = self._path("--git-common-dir")
-        self.index = self._path("--git-path", "index")
-        git_dir = self._path("--absolute-git-dir")
         if any((git_dir / name).exists() for name in ("MERGE_HEAD", "rebase-apply", "rebase-merge")):
             raise ValueError("仓库正在合并或变基")
         if (self.root / ".gitmodules").exists():
             raise ValueError("不支持子模块")
-        self.git("rev-parse", "--verify", "HEAD^{commit}")
+        self._index_cache: tuple[str, str] | None = None
 
     def git(self, *args, index=None, data=None, allow_detached=False):
         env = child_env()
@@ -72,18 +96,29 @@ class Repository:
         proc.check_returncode()
         return proc.stdout
 
-    def _path(self, *args):
-        value = os.fsdecode(self.git("rev-parse", *args).rstrip(b"\r\n"))
-        return (self.root / value).resolve()
-
     def baseline(self):
-        head = self.git("rev-parse", "HEAD").strip().decode("ascii")
-        branch = self.git("symbolic-ref", "-q", "HEAD", allow_detached=True)
-        staged = self.git("ls-files", "-s", "-z")
-        if any(item.startswith(b"160000 ") for item in staged.split(b"\0")):
-            raise ValueError("真实索引中存在不支持的 gitlink")
-        return Baseline(head, os.fsdecode(branch.rstrip(b"\r\n")) or None,
-                        hashlib.sha256(staged).hexdigest())
+        lines = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+        if len(lines) != 2:
+            raise ValueError("无法解析 HEAD 与分支信息")
+        head = lines[0].strip().decode("ascii")
+        raw_branch = os.fsdecode(lines[1].strip())
+        branch = None if raw_branch in ("", "HEAD") else raw_branch
+        # 仅当真实索引文件字节完全未变时复用上次 git ls-files 结果，避免重复启动子进程。
+        before_digest = _file_digest(self.index)
+        if before_digest is not None and self._index_cache is not None and before_digest == self._index_cache[0]:
+            staged_fingerprint = self._index_cache[1]
+        else:
+            staged = self.git("ls-files", "-s", "-z")
+            if any(item.startswith(b"160000 ") for item in staged.split(b"\0")):
+                self._index_cache = None
+                raise ValueError("真实索引中存在不支持的 gitlink")
+            staged_fingerprint = hashlib.sha256(staged).hexdigest()
+            after_digest = _file_digest(self.index)
+            if before_digest is not None and before_digest == after_digest:
+                self._index_cache = (before_digest, staged_fingerprint)
+            else:
+                self._index_cache = None
+        return Baseline(head, branch, staged_fingerprint)
 
     def check(self, baseline: Baseline):
         current = self.baseline()
@@ -145,6 +180,8 @@ class Snapshots:
         self.prefix = f"refs/wb/{run.name}/"
         self.limit = max_mb * 1024 * 1024
         self.last_backup_seq = None
+        self._snapshot_cache: tuple[str, str] | None = None
+        self._changes_cache: dict[tuple[str, str], dict[str, str]] = {}
         self.index = checked_path(run, "tmp.index")
         if self.index.exists() and repo.index.exists() and self.index.samefile(repo.index):
             raise ValueError("临时索引与真实索引指向相同文件")
@@ -178,6 +215,7 @@ class Snapshots:
                     large.append(name)
         if large:
             raise Blocked(Reason.LARGE, str(sorted(large)))
+        return bool(raw)
 
     def pin(self, label, tree):
         if not re.fullmatch(r"start|tested|[TR][1-9][0-9]*_(?:done|rejected)|backup_[1-9][0-9]*", label):
@@ -232,12 +270,22 @@ class Snapshots:
         return data
 
     def snapshot(self, label=None):
-        self._check_sizes()
+        dirty = self._check_sizes()
+        if not dirty and self._snapshot_cache is not None:
+            digest = _file_digest(self.index)
+            if digest is not None and digest == self._snapshot_cache[0]:
+                tree = self._snapshot_cache[1]
+                if label is not None:
+                    self.pin(label, tree)
+                return tree
         self._git("add", "-A")
         entries = self._git("ls-files", "-s", "-z").split(b"\0")
         if any(item.startswith(b"160000 ") for item in entries):
+            self._snapshot_cache = None
             raise ValueError("临时索引中存在不支持的 gitlink")
         tree = self._git("write-tree").strip().decode("ascii")
+        digest = _file_digest(self.index)
+        self._snapshot_cache = (digest, tree) if digest is not None else None
         if label is not None:
             self.pin(label, tree)
         return tree
@@ -252,9 +300,14 @@ class Snapshots:
         return seq
 
     def changes(self, before, after):
-        fields = _paths(self._git("diff", "--no-renames", "--name-status", "-z",
-                                  _tree(before), _tree(after)))
-        return dict(zip(fields[1::2], fields[::2], strict=True))
+        key = (_tree(before), _tree(after))
+        cached = self._changes_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        fields = _paths(self._git("diff", "--no-renames", "--name-status", "-z", *key))
+        result = dict(zip(fields[1::2], fields[::2], strict=True))
+        self._changes_cache[key] = result
+        return dict(result)
 
     def outside(self, before, after, allowed, generated, extra):
         patterns = (*allowed, *generated)
@@ -493,6 +546,7 @@ class Snapshots:
 
     def restore_files(self, target, paths):
         if paths:
+            self._snapshot_cache = None
             payload = b"".join(os.fsencode(p) + b"\0" for p in paths)
             self._git("restore", "--source=" + _tree(target), "--worktree",
                       "--pathspec-from-file=-", "--pathspec-file-nul", data=payload)

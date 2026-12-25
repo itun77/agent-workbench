@@ -17,5 +17,7 @@
 每次完成改动后，运行完整单元测试并人工检查本次改动是否包含私有数据：
 
 ```bash
-python -m unittest discover -s tests
+python tests/parallel.py
 ```
+
+该脚本按用例并行运行（默认最多 8 个进程，可用 `-j N` 调整），发现范围与 `python -m unittest discover -s tests` 相同；后者仍可用于串行运行。
