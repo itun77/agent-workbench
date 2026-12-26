@@ -1,10 +1,11 @@
-"""并行运行单元测试：按用例分发到多个进程，发现与导入方式同 python -m unittest discover -s tests。
+"""运行单元测试，发现与导入方式同 python -m unittest discover -s tests。
 
-测试耗时主要花在启动 git 子进程上，串行全量很慢；用例之间各自使用临时目录，可按进程并行。
+指定 -j 1 在当前进程串行执行，统计慢用例和本进程通过 subprocess.run 及其封装发起的 Git 调用。
 用法：python tests/parallel.py [-j 进程数] [-s 起始目录]
 """
 import argparse
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -44,9 +45,51 @@ def _run(test_id):
     }
 
 
+def _serial(suite):
+    from unittest.mock import patch
+
+    durations = []
+    calls = 0
+    git_time = 0.0
+    run = subprocess.run
+
+    def timed_run(*args, **kwargs):
+        nonlocal calls, git_time
+        cmd = args[0] if args else kwargs.get("args")
+        if not (isinstance(cmd, (list, tuple)) and cmd
+                and os.path.basename(str(cmd[0])).lower() in {"git", "git.exe"}):
+            return run(*args, **kwargs)
+        calls += 1
+        start = time.perf_counter()
+        try:
+            return run(*args, **kwargs)
+        finally:
+            git_time += time.perf_counter() - start
+
+    class TimedResult(unittest.TextTestResult):
+        def startTest(self, test):
+            super().startTest(test)
+            self.before = time.perf_counter(), calls, git_time
+
+        def stopTest(self, test):
+            start, count, seconds = self.before
+            durations.append((time.perf_counter() - start, test.id(), calls - count, git_time - seconds))
+            super().stopTest(test)
+
+    # 保留 unittest 的类级和模块级夹具，仅在本次串行运行期间计时。
+    with patch.object(subprocess, "run", timed_run):
+        result = unittest.TextTestRunner(stream=sys.stdout, resultclass=TimedResult).run(suite)
+    print(f"Git: {calls} calls in {git_time:.3f}s (jobs=1, current process)")
+    print("Slowest tests:")
+    for elapsed, name, count, seconds in sorted(durations, reverse=True)[:10]:
+        print(f"  {elapsed:.3f}s  Git: {count} calls in {seconds:.3f}s  {name}")
+    return 0 if result.wasSuccessful() else 1
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="并行运行单元测试")
-    parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1), help="工作进程数")
+    parser = argparse.ArgumentParser(description="运行单元测试")
+    parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                        help="工作进程数，1 表示在当前进程串行运行并统计耗时")
     parser.add_argument("-s", "--start", default=str(ROOT / "tests"), help="测试发现起始目录")
     args = parser.parse_args(argv)
     if args.jobs < 1:
@@ -59,6 +102,8 @@ def main(argv=None):
         for error in loader.errors:
             print(error, file=sys.stderr)
         return 1
+    if args.jobs == 1:
+        return _serial(suite)
     ids = list(_ids(suite))
     began = time.perf_counter()
     total = dict(run=0, failures=[], errors=[], skipped=0, expected=0, unexpected=[])
