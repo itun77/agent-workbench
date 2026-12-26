@@ -316,20 +316,19 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
         self.assertEqual(code, 0, legacy_env)
         self.assertIsNone(legacy_env["data"]["result"])
 
-    def test_result_delivery_invalid_blobs_pause_and_repair_flow(self):
+    def test_result_rejects_non_regular_or_oversized_blobs(self):
         from src.git_ops import Repository, Snapshots
 
-        # 1) 验证 Git tree 层面对非普通 blob（符号链接 120000、目录 040000、子模块 160000）和超 1 MiB 的严格拒绝
-        fixture = test_engine.Flow()
+        # 验证 Git tree 层面对非普通 blob（符号链接 120000、目录 040000、子模块 160000）和超 1 MiB 的严格拒绝
+        fixture = test_engine.GitFixture()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.init()
         repo = Repository(fixture.root)
-        snaps = Snapshots(repo, fixture.folder, 5)
+        snaps = Snapshots(repo, fixture.run, 5)
         head = repo.git("rev-parse", "HEAD").decode().strip()
 
         def make_special_tree(mode: str, oid: str, path: str) -> str:
-            idx = fixture.folder / "special.index"
+            idx = fixture.run / "special.index"
             idx.unlink(missing_ok=True)
             repo.git("read-tree", "HEAD", index=idx)
             repo.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", index=idx)
@@ -355,7 +354,8 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
         with self.assertRaisesRegex(ValueError, "大小上限"):
             snaps.read_blob(big_tree, "out/result.json", max_bytes=report.RESULT_MAX_BYTES)
 
-        # 2) 验证各种非严格 JSON 字节均被 parse_strict_json_object 拒绝
+    def test_result_rejects_invalid_json(self):
+        # 验证各种非严格 JSON 字节均被 parse_strict_json_object 拒绝
         deep = '{"a":' * 70 + '1' + '}' * 70
         bad_payloads = [
             ("utf8_bom", b'\xef\xbb\xbf{"ok": true}'),
@@ -373,7 +373,8 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
             with self.subTest(bad_json=label), self.assertRaises(ValueError):
                 report.parse_strict_json_object(raw)
 
-        # 3) 真实引擎端到端：缺失 / 无效 JSON / 超 1 MiB 走 FINAL 失败暂停（无交付），经修复任务后成功交付；ABORTED 报 result_not_ready
+    def test_result_delivery_invalid_blobs_pause_and_repair_flow(self):
+        # 缺失 / 无效 JSON / 超 1 MiB 走 FINAL 失败暂停（无交付），经修复任务后成功交付
         for case_name, writer in (
             ("missing_file", lambda f: f.put("a.txt", "only-code\n")),
             ("duplicate_key", lambda f: (f.put("a.txt", "v1\n"), f.put("out/result.json", '{"k": 1, "k": 2}'))),
@@ -445,7 +446,7 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
                 self.assertEqual(code, 0, res_done)
                 self.assertEqual(res_done["data"]["result"], {"repaired": case_name, "ok": True})
 
-        # ABORTED 运行必须报 result_not_ready
+    def test_aborted_result_is_not_ready(self):
         aborted_flow = test_engine.Flow()
         aborted_flow.setUp()
         self.addCleanup(aborted_flow.doCleanups)
