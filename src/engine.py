@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from . import context, regression, report, review_prep
 from .config import (ENGINE_ROOT, checked_path, is_link, load_config, load_project,
                      read_design, resolve_home, validate_tasks)
-from .git_ops import Repository, Snapshots, child_env, tree_fingerprint
+from .git_ops import Repository, Snapshots, _git_executable, child_env, tree_fingerprint
 from .lock import RepoLock, allocate_run, file_lock, request_lock
 from .models import Baseline, Blocked, Reason as R
 from .request_store import (RequestConflict, RequestUnavailable, _FrozenInput,
@@ -63,7 +63,7 @@ def read_state(home, rid):
 def engine_version(root):
     if not (root / ".git").exists():
         return None, False
-    git = ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root)]
+    git = [_git_executable(), "--no-optional-locks", "--literal-pathspecs", "-C", str(root)]
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], env=child_env())
     files = subprocess.check_output([*git, "status", "--porcelain=v1", "-z",
                                      "--no-renames", "-uall"], env=child_env())

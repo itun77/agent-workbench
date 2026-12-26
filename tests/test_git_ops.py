@@ -42,6 +42,52 @@ def _template_repo() -> Path:
     return _TEMPLATE_REPO
 
 
+class GitExecutableTests(unittest.TestCase):
+    def test_git_command_keeps_default_lookup_for_nonstandard_paths(self):
+        from src.git_ops import _git_executable
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for platform, path in (
+                ("nt", None), ("nt", root / "git.cmd"), ("nt", root / "git.bat"),
+                ("nt", root / "tools" / "git.exe"), ("nt", Path("cmd") / "git.exe"),
+                ("posix", root / "bin" / "git"),
+            ):
+                with (
+                    self.subTest(platform=platform, path=path),
+                    patch("src.git_ops.os") as system,
+                    patch("src.git_ops.shutil.which", return_value=str(path) if path else None),
+                ):
+                    system.name = platform
+                    self.assertEqual(_git_executable(), "git")
+
+    def test_windows_git_installation_and_fallbacks(self):
+        from src.git_ops import _git_executable, _windows_git_binary
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "Git demo"
+            wrapper = root / "cmd" / "git.exe"
+            wrapper.parent.mkdir(parents=True)
+            wrapper.touch()
+            binary = root / "mingw64" / "bin" / "git.exe"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            # 自定义包装器旁边即使有同名文件，也不能仅凭相对位置切换。
+            self.assertEqual(_windows_git_binary(wrapper), wrapper)
+            (root / "git-cmd.exe").touch()
+            self.assertEqual(_windows_git_binary(wrapper), binary)
+            with patch("src.git_ops.os") as system, patch("src.git_ops.shutil.which", return_value=str(wrapper)):
+                system.name = "nt"
+                self.assertEqual(_git_executable(), str(binary))
+                system.name = "posix"
+                self.assertEqual(_git_executable(), "git")
+            self.assertEqual(_windows_git_binary(binary), binary)
+            shim = root / "tools" / "git.exe"
+            self.assertEqual(_windows_git_binary(shim), shim)
+            binary.unlink()
+            self.assertEqual(_windows_git_binary(wrapper), wrapper)
+
+
 class GitFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -75,6 +121,33 @@ class GitFixture(unittest.TestCase):
         self.baseline = self.repo.baseline()
         self.snap = Snapshots(self.repo, self.run, max_mb=limit)
         return self.snap.snapshot("start")
+
+
+class GitCommandTests(GitFixture):
+    def test_batch_path_is_not_used_for_git_commands(self):
+        from src.engine import engine_version
+
+        head = self.git("rev-parse", "HEAD").decode("ascii")
+        for suffix in ("cmd", "bat"):
+            script = self.base / f"git.{suffix}"
+            with self.subTest(suffix=suffix), patch("src.git_ops.shutil.which", return_value=str(script)):
+                self.assertEqual(engine_version(self.root), (head, False))
+                self.assertEqual(Repository(self.root).baseline().head, head)
+
+    def test_engine_and_snapshots_match_git(self):
+        from src.engine import engine_version
+
+        head = self.git("rev-parse", "HEAD").decode("ascii")
+        self.assertEqual(engine_version(self.root), (head, False))
+        self.put("new file.txt", "new\n")
+        self.assertEqual(engine_version(self.root), (head, True))
+        self.git("add", "new file.txt")
+        self.assertEqual(engine_version(self.root), (head, True))
+        staged = self.git("write-tree").decode("ascii")
+        self.assertEqual(self.snapshots(), staged)
+        self.put("a.txt", "changed\n")
+        self.assertNotEqual(self.snap.snapshot(), staged)
+        self.assertEqual(self.git("write-tree").decode("ascii"), staged)
 
 
 class SnapshotTests(GitFixture):

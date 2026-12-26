@@ -47,6 +47,28 @@ _INDEX_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _VERIFIED_GIT_PATHS: set[str] = set()
 
 
+def _windows_git_binary(wrapper: Path) -> Path:
+    # 仅识别 Git for Windows 的标准安装布局，不改 PATH 或覆盖其他 Git 入口。
+    if (not wrapper.is_absolute() or wrapper.name.lower() != "git.exe"
+            or wrapper.parent.name.lower() != "cmd"):
+        return wrapper
+    root = wrapper.parent.parent
+    binary = root / "mingw64" / "bin" / "git.exe"
+    if (root / "git-cmd.exe").is_file() and binary.is_file():
+        return binary
+    return wrapper
+
+
+def _git_executable() -> str:
+    # which 在 Windows 上也可能匹配批处理脚本。仅标准安装走直连，其余保留原命令查找方式。
+    if os.name == "nt" and (path := shutil.which("git")):
+        wrapper = Path(path)
+        binary = _windows_git_binary(wrapper)
+        if binary != wrapper:
+            return str(binary)
+    return "git"
+
+
 def _file_digest(path: Path) -> str | None:
     try:
         info = path.stat()
@@ -60,7 +82,11 @@ def _file_digest(path: Path) -> str | None:
 class Repository:
     def __init__(self, workspace: Path):
         self.root = workspace.resolve(strict=True)
-        git_bin = shutil.which("git")
+        self._git_bin = _git_executable()
+        # Windows 回退时 which 的结果未必是实际执行的文件，不能用它缓存版本。
+        git_bin = self._git_bin
+        if git_bin == "git":
+            git_bin = None if os.name == "nt" else shutil.which("git")
         if git_bin is None or git_bin not in _VERIFIED_GIT_PATHS:
             version = self.git("--version")
             pair = re.search(rb"git version (\d+)\.(\d+)", version)
@@ -88,7 +114,7 @@ class Repository:
         env = child_env()
         if index is not None:
             env["GIT_INDEX_FILE"] = str(index.absolute())
-        cmd = ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(self.root),
+        cmd = [self._git_bin, "--no-optional-locks", "--literal-pathspecs", "-C", str(self.root),
                "-c", "core.quotepath=false", *args]
         proc = subprocess.run(cmd, env=env, input=data, capture_output=True)
         if allow_detached and proc.returncode == 1:
