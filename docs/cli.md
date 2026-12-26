@@ -65,7 +65,9 @@ wb stats
   ```json
   {"version": 1, "ok": true, "command": "status", "data": {...}, "error": null}
   ```
-  失败时 `ok=false`、`data=null`、`error={"code": "<错误码>", "message": "<脱敏说明>"}`。
+  失败时 `ok=false`、`data=null`，`error` 的基本格式为 `{"code": "<错误码>", "message": "<脱敏说明>"}`。
+- **初始化后的清理失败时**，`wb init --tasks <file> --json` 以 `1` 退出，返回 `error.code="operation_failed"`。只有当工作台核实本次运行已保存为 `READY` 且仍持有工作区锁时，才会额外返回 `error.run_id`。
+  拿到编号后，先用 `wb status <编号> --json` 查询该运行，避免重复初始化。缺少 `error.run_id` 也不能断定运行未创建。
 - **退出码与稳定错误码**：
   - 成功退出 `0`；`wb run --json` 返回 `PAUSED` 时退出 `2`、`WAITING_MANUAL` 时退出 `3`，两者均仍返回 `ok=true` 的有效运行快照；命令错误或 `result` 未就绪一律退出 `1`。
   - 常见错误码：`invalid_arguments`（含非法运行/请求编号、参数错误）、`not_found`、`invalid_tasks`、`busy`、`invalid_state`、`request_conflict`（同项目同请求号绑定了不同任务单字节、`allow_dirty` 或工作区）、`request_unavailable`（绑定记录或对应运行状态缺失/损坏，须人工核查）、`result_not_ready`（运行未到达 `DONE`，含 `ABORTED`）、`operation_failed`。
