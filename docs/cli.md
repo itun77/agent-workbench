@@ -41,7 +41,7 @@ wb stats
 | `wb run <编号> --reason "<理由>"` | 外部进程中断暂停后，确认原进程已停止并继续 |
 | `wb approve <编号> --reason "<理由>"` | 人工放行当前任务（不可绕过失败测试） |
 | `wb rollback <编号> [--to-start]` | 显式回滚到当前任务起点（FINAL 回滚到最后完成快照）；加 `--to-start` 回到运行起点 |
-| `wb abort <编号> [--rollback]` | 终止运行并释放锁；默认保留现场，加 `--rollback` 同时回滚到运行起点 |
+| `wb abort <编号> --reason "<原因>" [--rollback]` | 终止运行并释放锁；记录中止原因，默认保留现场，加 `--rollback` 同时回滚到运行起点 |
 | `wb status [编号] [--json]` | 查看指定或所有未终结运行的状态、锁信息与下一步可用命令（`--json` 须指定单个编号） |
 | `wb result <编号> [--json]` | 读取已完成运行的冻结 JSON 交付结果（默认输出 JSON） |
 | `wb stats [--project <名>]` | 读取 `~/.agent-workbench/data/history.jsonl` 输出通过率、驳回率等统计 |

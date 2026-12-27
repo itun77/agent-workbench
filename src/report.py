@@ -318,6 +318,8 @@ def run_snapshot(s, *, original_task_ids=None):
 def summary(s, status):
     lines = [f"# {s['title']} · {status}", "", f"{s['project']} / {s['run_id']}",
              s["workspace"], f"{s['started_at']} — {s['ended_at']}"]
+    if status == "ABORTED" and s.get("abort_reason"):
+        lines.append(f"中止原因：{s['abort_reason']}")
     for name in [*s["task_order"], "FINAL"]:
         t = s["final"] if name == "FINAL" else s["tasks"][name]
         lines.extend(["", f"## {name} {t.get('title', '')}"])
@@ -354,7 +356,10 @@ def record(s, target):
             "engine_dirty", "task_order", "final")
     task_keys = ("status", "round", "skipped", "history")
     tasks = {k: {field: t[field] for field in task_keys} for k, t in s["tasks"].items()}
-    return {**{k: s[k] for k in keys}, "history_version": 1, "status": target, "tasks": tasks}
+    row = {**{k: s[k] for k in keys}, "history_version": 1, "status": target, "tasks": tasks}
+    if target == "ABORTED" and s.get("abort_reason"):
+        row["abort_reason"] = s["abort_reason"]
+    return row
 
 
 def _contains(path, row):

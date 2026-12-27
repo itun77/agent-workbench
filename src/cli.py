@@ -34,9 +34,9 @@ def commands(s):
         return [base + ' --reason "已确认原外部进程停止"']
     if why == R.ROLLBACK:
         recovery = s["recovery"]
-        cmd = f"wb abort {rid} --rollback" if recovery["abort"] else (
+        cmd = f'wb abort {rid} --reason "<原因>" --rollback' if recovery["abort"] else (
             f"wb rollback {rid}" + (" --to-start" if recovery["to_start"] else ""))
-        return [cmd, f"wb abort {rid}"]
+        return [cmd, f'wb abort {rid} --reason "<原因>"']
     choices = TRANSITIONS.get(why, ("resume", "switch"))
     result = []
     for choice in choices:
@@ -64,8 +64,8 @@ def commands(s):
             result.append(base + " --from " + choice)
     if why not in (R.HEAD, R.INDEX, R.LARGE):
         result.extend([f"wb rollback {rid}", f"wb rollback {rid} --to-start",
-                       f"wb abort {rid} --rollback"])
-    return result + [f"wb abort {rid}"]
+                       f'wb abort {rid} --reason "<原因>" --rollback'])
+    return result + [f'wb abort {rid} --reason "<原因>"']
 
 
 def _status_color(status):
@@ -252,6 +252,8 @@ def show(s, *, home: Path | None = None, show_lock=False, stream=None):
         t = s["final"]
     if s["pause_detail"]:
         lines.append(row("原因", f"{s['pause_reason']}{sep}{s['pause_detail']}"))
+    elif s.get("abort_reason"):
+        lines.append(row("原因", s["abort_reason"]))
     lock, (state_text, lock_abnormal) = _lock_status(s, data_home)
     if show_lock or lock_abnormal:
         if lock_abnormal:
@@ -884,6 +886,7 @@ def parser(*, include_json=True):
     rollback.add_argument("--to-start", action="store_true")
     abort = subs.add_parser("abort")
     abort.add_argument("rid")
+    abort.add_argument("--reason", required=True)
     abort.add_argument("--rollback", action="store_true")
     status = subs.add_parser("status")
     status.add_argument("rid", nargs="?")

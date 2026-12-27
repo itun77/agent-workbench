@@ -285,6 +285,15 @@ class Engine:
                     self.lock.release()
                 return s
             self.lock.check_owner()
+            abort_reason = None
+            if action == "abort":
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("中止运行必须说明原因")
+                abort_reason = reason.strip()
+                try:
+                    abort_reason.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError("中止原因包含无效 UTF-8 文本") from exc
             if s.get("closing"):
                 # 已追加历史时只补收尾。写入之前中断则先复查 I11。
                 if s["closing"] == "DONE" and not report.history_contains(
@@ -308,11 +317,12 @@ class Engine:
                         return s
                     raise ValueError("必须先确认原外部进程已停止")
             if action == "abort" and not rollback:
-                return self._finish("ABORTED")
+                return self._finish("ABORTED", abort_reason=abort_reason)
             try:
                 self._attach()
                 if action == "rollback" or (action == "abort" and rollback):
-                    return self._rollback(to_start or rollback, action == "abort")
+                    return self._rollback(to_start or rollback, action == "abort",
+                                          abort_reason=abort_reason)
                 self.config = load_config(self.root, self.home)
                 if profile is not None:
                     pair = self.config.get("profiles", {}).get(profile)
@@ -1047,7 +1057,7 @@ class Engine:
             s["post"] = dict(output=f"{name}/manual", switch=False, error=None)
         self._run("IMPLEMENT")
 
-    def _rollback(self, to_start, abort):
+    def _rollback(self, to_start, abort, abort_reason=None):
         s = self.s
         target = s["tree_run_start"] if to_start else (
             self.base_final if self.step == "FINAL" else self.task["tree_pre"] or self._task_start())
@@ -1069,7 +1079,7 @@ class Engine:
         recorded = None if self.step == "FINAL" else self.key
         self._event("ROLLBACK", R.ROLLED_BACK, target=target)
         if abort:
-            return self._finish("ABORTED")
+            return self._finish("ABORTED", abort_reason=abort_reason)
         reset = []
         if to_start:
             s["task_order"] = [t["id"] for t in self.original_tasks]
@@ -1087,10 +1097,13 @@ class Engine:
                                    seq=old["seq"], scope_extra=old["scope_extra"])
         return self._pause(R.ROLLED_BACK, target)
 
-    def _finish(self, target):
+    def _finish(self, target, abort_reason=None):
         s = self.s
         if not s.get("closing"):
-            s.update(closing=target, ended_at=now(), in_flight=None, manual_pending=None)
+            updates = dict(closing=target, ended_at=now(), in_flight=None, manual_pending=None)
+            if target == "ABORTED" and abort_reason is not None:
+                updates["abort_reason"] = abort_reason
+            s.update(updates)
             self.save()
         report.atomic_write(self.folder / "summary.md", report.summary(s, target))
         report.append_once(self.home, report.record(s, target))

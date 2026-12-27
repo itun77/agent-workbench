@@ -253,7 +253,16 @@ full = {argv(final)}
         self.assertEqual(len(self.calls), 1)
         self.fake.actions = ["WAIT"]
         self.assertEqual(self.execute(reason="进程已停止")["status"], "WAITING_MANUAL")
-        self.assertEqual(self.execute("abort")["status"], "ABORTED")
+        with self.assertRaises(ValueError):
+            self.execute("abort")
+        with self.assertRaises(ValueError):
+            self.execute("abort", reason="   ")
+        aborted = self.execute("abort", reason="确认结束当前运行")
+        self.assertEqual(aborted["status"], "ABORTED")
+        self.assertEqual(aborted["abort_reason"], "确认结束当前运行")
+        self.assertIn("中止原因：确认结束当前运行", (self.folder / "summary.md").read_text(encoding="utf-8"))
+        row = json.loads(self.history.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["abort_reason"], "确认结束当前运行")
         self.assertFalse(self.lock.exists())
 
     def test_final_repair_is_reviewed(self):
@@ -294,7 +303,12 @@ full = {argv(final)}
         self.init()
         self.fake.actions = [self.change("v1")]
         self.assertEqual(self.execute()["pause_reason"], "test_mutated_workspace")
-        self.assertEqual(self.execute("abort", rollback=True)["status"], "ABORTED")
+        aborted = self.execute("abort", rollback=True, reason="测试不稳定，回滚中止")
+        self.assertEqual(aborted["status"], "ABORTED")
+        self.assertEqual(aborted["abort_reason"], "测试不稳定，回滚中止")
+        self.assertIn("中止原因：测试不稳定，回滚中止", (self.folder / "summary.md").read_text(encoding="utf-8"))
+        row = json.loads(self.history.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["abort_reason"], "测试不稳定，回滚中止")
         self.configure(test="open('bad.txt','a').write('x')")
         self.init()
         self.fake.actions = [self.change("v2")]
@@ -310,7 +324,7 @@ full = {argv(final)}
         self.assertEqual(self.execute()["pause_reason"], "index_changed")
         with self.assertRaises(ValueError):
             self.execute("approve", reason="不允许")
-        self.assertEqual(self.execute("abort")["status"], "ABORTED")
+        self.assertEqual(self.execute("abort", reason="暂存区异常中止")["status"], "ABORTED")
         self.assertEqual(self.git("show", ":a.txt"), b"changed")
 
     def test_repair_explicit_then_do_not_auto_loop(self):
@@ -368,10 +382,32 @@ full = {argv(final)}
             original(root, row)
             raise OSError("interrupted")
         with patch.object(report, "append_once", crash), self.assertRaises(OSError):
-            self.execute("abort")
+            self.execute("abort", reason="中断前中止原因")
         self.assertTrue(self.lock.exists())
-        self.assertEqual(self.execute()["status"], "ABORTED")
-        self.assertEqual(len(self.history.read_text(encoding="utf-8").splitlines()), 1)
+        recovered = self.execute()
+        self.assertEqual(recovered["status"], "ABORTED")
+        self.assertEqual(recovered["abort_reason"], "中断前中止原因")
+        self.assertIn("中止原因：中断前中止原因", (self.folder / "summary.md").read_text(encoding="utf-8"))
+        rows = [json.loads(line) for line in self.history.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["abort_reason"], "中断前中止原因")
+        self.assertFalse(self.lock.exists())
+
+    def test_abort_rejects_invalid_utf8_before_rollback(self):
+        self.init()
+        path = self.put("a.txt", "待保留的修改")
+        state_before = self.state_path.read_bytes()
+        with self.assertRaises(ValueError) as error:
+            self.execute("abort", rollback=True, reason="无效原因\udcff")
+        self.assertEqual(path.read_text(encoding="utf-8"), "待保留的修改")
+        self.assertEqual(self.state_path.read_bytes(), state_before)
+        self.assertTrue(self.lock.exists())
+        self.assertFalse(self.history.exists())
+        self.assertIn("UTF-8", str(error.exception))
+
+        aborted = self.execute("abort", rollback=True, reason="确认回滚")
+        self.assertEqual(aborted["status"], "ABORTED")
+        self.assertEqual(path.read_bytes(), b"base\n")
         self.assertFalse(self.lock.exists())
 
     def test_rollback_failure_holds_lock(self):
@@ -380,11 +416,12 @@ full = {argv(final)}
         self.execute()
         (self.root / "a.txt").unlink()
         self.put("a.txt/x.local", "protected")
-        s = self.execute("abort", rollback=True)
+        s = self.execute("abort", rollback=True, reason="首次尝试回滚中止")
         self.assertEqual(s["pause_reason"], "rollback_incomplete")
+        self.assertNotIn("abort_reason", s)
         self.assertTrue(self.lock.exists())
         self.assertEqual(self.execute()["status"], "PAUSED")
-        self.assertEqual(self.execute("abort")["status"], "ABORTED")
+        self.assertEqual(self.execute("abort", reason="保留现场直接中止")["status"], "ABORTED")
 
     def test_drift_between_tasks_is_attributed_to_next(self):
         self.init(self.task, dict(self.task, id="T2"))
@@ -487,7 +524,7 @@ full = {argv(final)}
         self.fake.actions = ["WAIT"]
         self.execute()
         self.assertNotIn("R1 修复最终回归", self.calls[-1][-1])
-        self.execute("abort")
+        self.execute("abort", reason="核验总结不含已废弃修复任务")
         self.assertNotIn("## R1 ", (self.folder / "summary.md").read_text(encoding="utf-8"))
 
     def test_unconfigured_live_run_stays_ready(self):
@@ -497,19 +534,20 @@ full = {argv(final)}
         self.assertEqual(json.loads(self.state_path.read_bytes())["status"], "READY")
 
     def test_cli_exit_codes_and_no_duplicate_on_completion(self):
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
         from io import StringIO
         from src.cli import main
         self.init()
         self.fake.actions = ["WAIT"]
         def invoke(*args):
-            with redirect_stdout(StringIO()):
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 return main(list(args), root=self.engine, home=self.home, factory=self.fake.factory)
 
         self.assertEqual(invoke("run", self.rid), 3)
         self.assertEqual(invoke("status", self.rid), 0)
         self.assertEqual(invoke("run", self.rid), 2)
-        self.assertEqual(invoke("abort", self.rid), 0)
+        self.assertEqual(invoke("abort", self.rid), 1)
+        self.assertEqual(invoke("abort", self.rid, "--reason", "CLI 退出码测试中止"), 0)
         self.assertEqual(invoke("run", self.rid), 0)
         self.assertEqual(len(self.history.read_text(encoding="utf-8").splitlines()), 1)
 
@@ -594,7 +632,7 @@ full = {argv(final)}
         self.assertEqual(s["role_overrides"]["implement"]["runner"], "agy_cli")
         with self.assertRaises(ValueError):
             self.execute(profile="codex")
-        self.execute("abort")
+        self.execute("abort", reason="测试新运行不沿用旧 profile")
         self.assertEqual(self.init()["role_overrides"], {})
 
     def test_agy_review_uses_isolated_copy_and_blocks_copy_mutation(self):
@@ -1860,7 +1898,7 @@ full = {argv(final)}
 
         # 2) 直接传路径时，若在获取仓库锁期间任务单被外部替换，则中止初始化且不发布请求绑定、不残留仓库锁
         self.rid = rid
-        self.execute("abort")
+        self.execute("abort", reason="释放仓库锁用于下一场景")
         self.assertFalse((self.root / ".git/wb.lock").exists())
 
         real_acquire = RepoLock.acquire

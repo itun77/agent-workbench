@@ -68,6 +68,15 @@ class CLI(unittest.TestCase):
         self.assertIn(f"wb run {RUN_ID} --from test", blocked_opts)
         mutated_opts = commands(dict(no_cert, pause_reason=Reason.REVIEW_MUTATED))
         self.assertIn(f"wb run {RUN_ID} --from review", mutated_opts)
+        self.assertIn(f'wb abort {RUN_ID} --reason "<原因>"', mutated_opts)
+        self.assertIn(f'wb abort {RUN_ID} --reason "<原因>" --rollback', mutated_opts)
+
+        rb_abort = commands(dict(s, pause_reason=Reason.ROLLBACK,
+                                 recovery=dict(abort=True, to_start=True)))
+        self.assertEqual(rb_abort, [
+            f'wb abort {RUN_ID} --reason "<原因>" --rollback',
+            f'wb abort {RUN_ID} --reason "<原因>"',
+        ])
 
     def test_show_formats_evidence_paths_hints_and_ascii_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -697,12 +706,28 @@ full = {argv(final)}
         self.assertEqual(snap["current_step"], "TEST")
         self.assertEqual(snap["current_task_id"], "T1")
 
-        # 中止运行后：current_task_id 为 null，但保留阶段信息；run --json 不带附加选项 ok=true 退出 0
+        # 中止运行：缺少或空白 --reason 被拒绝，填写原因后写入 state / summary.md / history.jsonl
         saved["status"] = "READY"
         saved["current_step"] = "IMPLEMENT"
         state_path.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
         code, _, _ = self._invoke(["abort", rid])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
+        code, _, err = self._invoke(["abort", rid, "--reason", "   "])
+        self.assertEqual(code, 1)
+        self.assertIn("原因", err)
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["status"], "READY")
+
+        abort_reason = "任务拆分调整，终止当前运行"
+        code, abort_out, abort_err = self._invoke(["abort", rid, "--reason", abort_reason])
+        self.assertEqual(code, 0, abort_err)
+        self.assertIn(abort_reason, abort_out)
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["abort_reason"], abort_reason)
+        summary_lines = (self.home / "runs" / rid / "summary.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(summary_lines[0], "# 示例计划 · ABORTED")
+        self.assertIn(f"中止原因：{abort_reason}", summary_lines[1:7])
+        history_rows = [json.loads(line) for line in (self.home / "data/history.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(history_rows[-1]["status"], "ABORTED")
+        self.assertEqual(history_rows[-1]["abort_reason"], abort_reason)
 
         code, out, _ = self._invoke(["status", rid, "--json"])
         self.assertEqual(code, 0)
@@ -1045,7 +1070,7 @@ full = {argv_ok}
         self.assertTrue(no_id_res["ok"])
         self.assertFalse(no_id_res["data"]["reused"])
         self.assertFalse((self.home / "requests").exists())
-        self.assertEqual(self._invoke(["abort", no_id_res["data"]["run_id"]])[0], 0)
+        self.assertEqual(self._invoke(["abort", no_id_res["data"]["run_id"], "--reason", "测试中止"])[0], 0)
 
         # 3) 合法边界编号（1 字符与 128 字符）及严格区分大小写（Req-1 与 req-1 互不冲突）
         long_id = "0" + "a._-" * 31 + "XYZ"
@@ -1059,7 +1084,7 @@ full = {argv_ok}
             self.assertTrue(res["ok"])
             self.assertFalse(res["data"]["reused"])
             rids.append(res["data"]["run_id"])
-            self.assertEqual(self._invoke(["abort", res["data"]["run_id"]])[0], 0)
+            self.assertEqual(self._invoke(["abort", res["data"]["run_id"], "--reason", "测试中止"])[0], 0)
         self.assertEqual(len(set(rids)), 3)
         # 绑定文件名使用哈希，不含原始请求编号或项目名明文
         for valid_id in ["a", "A", long_id]:
@@ -1148,7 +1173,7 @@ full = {argv_ok}
         code, out, _ = self._invoke(["init", "--tasks", str(self.draft), "--request-id", "Req.Aborted", "--json"])
         self.assertEqual(code, 0)
         abort_rid = self._parse_json_line(out)["data"]["run_id"]
-        self.assertEqual(self._invoke(["abort", abort_rid])[0], 0)
+        self.assertEqual(self._invoke(["abort", abort_rid, "--reason", "测试中止"])[0], 0)
         code, out, _ = self._invoke(["init", "--tasks", str(self.draft), "--request-id", "Req.Aborted", "--json"])
         self.assertEqual(code, 0)
         reused_aborted = self._parse_json_line(out)
@@ -1255,7 +1280,7 @@ full = {argv_ok}
         self.assertFalse(binding_path.exists())
 
         # 中止旧运行释放锁后，同 req_id 首次初始化成功（reused=False）
-        self.assertEqual(self._invoke(["abort", legacy_rid])[0], 0)
+        self.assertEqual(self._invoke(["abort", legacy_rid, "--reason", "测试中止"])[0], 0)
         code, out, err = self._invoke(["init", "--tasks", str(self.draft), "--request-id", req_id, "--json"])
         self.assertEqual(code, 0, out)
         self.assertEqual(err, "")
@@ -1338,7 +1363,7 @@ full = {argv_ok}
         self.assertEqual(self._parse_json_line(out)["error"]["code"], "request_unavailable")
         self.assertTrue(lock_path.is_file())
 
-        self.assertEqual(self._invoke(["abort", rid])[0], 0)
+        self.assertEqual(self._invoke(["abort", rid, "--reason", "测试中止"])[0], 0)
         shutil.rmtree(self.home / "requests")
         (self.home / "requests").write_text("not-a-dir", encoding="utf-8")
         code, out, err = self._invoke(["init", "--tasks", str(self.draft), "--request-id", "Req-Blocked", "--json"])
@@ -1442,7 +1467,7 @@ full = {argv_ok}
             seen_closing.append((state["status"], state.get("closing")))
 
         with patch("src.engine.report.save_state", side_effect=save_and_probe):
-            c, o, e = self._invoke(["abort", rid_wait, "--rollback"])
+            c, o, e = self._invoke(["abort", rid_wait, "--rollback", "--reason", "回滚中止"])
         self.assertEqual(c, 0, e)
         self.assertIn(("WAITING_MANUAL", "ABORTED"), seen_closing)
         self.assertEqual(seen_closing[-1], ("ABORTED", None))
@@ -1468,7 +1493,7 @@ full = {argv_ok}
         ])
         c, o, e = self._invoke(["run", rid_blocked, "--json"], factory=r_blocked.factory)
         self.assertEqual(c, 2, o)
-        self.assertEqual(self._invoke(["abort", rid_blocked, "--rollback"])[0], 0)
+        self.assertEqual(self._invoke(["abort", rid_blocked, "--rollback", "--reason", "回滚中止"])[0], 0)
 
         c, o, e = self._invoke(["init", "--tasks", str(self.draft), "--request-id", req_blocked, "--json"])
         self.assertEqual(c, 0, o)
