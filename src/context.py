@@ -3,6 +3,30 @@ import json
 import re
 
 from .config import checked_path
+from .models import Blocked, Reason as R
+from .runners import parse_result
+
+
+def rejection_receipt(folder, task_id, event):
+    """全量复审引用旧驳回时，沿用增量审查的回执完整性校验。"""
+    output = event.get("output")
+    seq = event.get("seq")
+    expected = event.get("output_sha256")
+    if type(seq) is not int or output != f"{task_id}/{seq:02d}_review.md" or not expected:
+        raise Blocked(R.REVIEW_BLOCKED, "已记录驳回缺少回执路径或校验摘要")
+    try:
+        raw = checked_path(folder, output).read_bytes()
+    except (OSError, ValueError) as exc:
+        raise Blocked(R.REVIEW_BLOCKED, f"已记录驳回的回执缺失或不可读：{output}") from exc
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise Blocked(R.REVIEW_BLOCKED, f"已记录驳回的回执校验摘要不符：{output}")
+    try:
+        result = parse_result(raw, "REVIEW")
+    except ValueError as exc:
+        raise Blocked(R.REVIEW_BLOCKED, f"已记录驳回的回执无效：{exc}") from exc
+    if result["verdict"] != "REJECT" or result["coverage"] != event.get("coverage"):
+        raise Blocked(R.REVIEW_BLOCKED, f"已记录驳回的回执内容与记录不符：{output}")
+    return raw.decode("utf-8")
 
 
 def tail(path):
@@ -203,7 +227,7 @@ def format_incremental(info: dict) -> str:
         parts.append("\n".join([
             f"累计差异补查方式（隔离审查副本内专用只读资料目录 {mat_dir}/，与项目路径隔离，不得修改任何文件）：",
             *file_lines,
-            "若所需资料缺失或无法读取，不得假设通过，须返回 VERDICT: BLOCKED 并说明所缺资料。",
+            "若所需资料缺失或无法读取，不得假设通过，须返回 BLOCKED 并说明所缺资料。",
         ]))
     else:
         gen = info.get("generated_paths") or []
@@ -222,8 +246,28 @@ def format_incremental(info: dict) -> str:
     return "\n\n".join(parts)
 
 
+def _review_context(task):
+    """只取当前任务最近一次回滚后的驳回和仍有效的阻塞原因。"""
+    rejected = 0
+    latest_reject = reason = None
+    for event in reversed(task["history"]):
+        if event["step"] == "ROLLBACK":
+            break
+        if event["step"] == "REVIEW" and event.get("verdict") == "REJECT":
+            rejected += 1
+            if latest_reject is None:
+                latest_reject = event
+        elif not latest_reject and not reason:
+            if event["step"] == "TEST" and event.get("failure_class") == R.REVIEW_BLOCKED:
+                reason = event.get("summary")
+            elif event["step"] == "REVIEW" and (
+                    event.get("verdict") == "BLOCKED" or event.get("failure_class") == R.PARSE_FAILED):
+                reason = event.get("summary") or "没有有效的终止裁决"
+    return rejected, latest_reject, reason
+
+
 def build(root, folder, role, template, state, spec, commands, patch, stats, project_rules,
-          folded="", incremental=None, allow_missing_review=False):
+          folded="", incremental=None):
     raw = checked_path(root, template).read_bytes()
     task = state["tasks"][spec["id"]]
     sections = [raw.decode("utf-8"), f"步骤 {role.upper()}，独立新会话",
@@ -240,20 +284,24 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
         sections.extend(["已完成任务", *completed])
         if state.get("design_doc"):
             sections.append(f"有歧义时参考 {state['design_doc']}，不得扩大任务范围。")
+        decisions = []
+        for event in reversed(task["history"]):
+            if event["step"] == "ROLLBACK":
+                break
+            if event["step"] == "DECISION":
+                decisions.append(event)
+        if decisions:
+            sections.append("本任务的人工决定（按时间顺序，同一事项以最新决定为准，仍须遵守已确认的任务、范围和验收标准）")
+            for event in reversed(decisions):
+                sections.extend(["提请决定的问题", event["request"], "人工决定", event["override_reason"]])
         if task.get("interruption"):
             sections.append(f"上次中断，可能存在未完成改动。{task['interruption']}")
         for log in spec.get("final_logs", []):
             sections.extend([f"最终回归记录 {log}", _failure_excerpt(folder / log)])
     if stats.strip():
         sections.extend(["变更统计", stats.decode("utf-8", errors="replace")])
+    rejected, latest_reject, blocked_reason = _review_context(task)
     if role == "review":
-        # 测试返工及补证不算审查驳回，回滚之前的结论不影响当前审查重点。
-        rejected = 0
-        for event in reversed(task["history"]):
-            if event["step"] == "ROLLBACK":
-                break
-            if event["step"] == "REVIEW" and event.get("verdict") == "REJECT":
-                rejected += 1
         stage = ("首审", "复审", "收尾复审")[min(rejected, 2)]
         sections.append(f"审查阶段：{stage}\n已验证快照 {task['tested_tree']}")
         if incremental:
@@ -280,12 +328,10 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
     if role == "review" and incremental:
         sections.extend([f"基准驳回原文（审查记录 #{incremental['base_seq']}）",
                          incremental["base_receipt"]])
-    elif task.get("last_review"):
-        try:
-            sections.extend(["上次独立审查", (folder / task["last_review"]).read_text(encoding="utf-8")])
-        except FileNotFoundError:
-            if not allow_missing_review:
-                raise
+    elif latest_reject and latest_reject.get("output"):
+        sections.extend(["上次独立审查的驳回原文", rejection_receipt(folder, spec["id"], latest_reject)])
+    if blocked_reason:
+        sections.extend(["最近一次审查阻塞摘要", blocked_reason])
     if folded:
         sections.extend([FOLDED_HEADING, folded])
     sections.extend(["当前差异", patch.decode("utf-8", errors="replace")])

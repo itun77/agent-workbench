@@ -18,11 +18,13 @@ from src.config import ENGINE_ROOT
 from src.engine import TRANSITIONS, run_test
 from src.lock import file_lock, request_key_hash, request_lock
 from src.models import Reason
-from src.runners import RunResult, route, verdict
+from src.runners import RunResult, parse_result, route
 
 if __package__:
+    from .test_engine import impl_reply, review_reply
     from .test_git_ops import GitFixture
 else:
+    from test_engine import impl_reply, review_reply
     from test_git_ops import GitFixture
 
 
@@ -239,12 +241,14 @@ class CLI(unittest.TestCase):
             show(done_state, home=home, show_lock=False, stream=corrupt_buf)
             self.assertIn("(异常)", corrupt_buf.getvalue())
 
-    def test_parser_requires_terminating_pair(self):
-        ok = "VERDICT: PASS\nSUMMARY: ok"
-        for text in ["", "PASS", ok + "\nmore", ok + "\nVERDICT: REJECT", "VERDICT: PASS\nSUMMARY:   "]:
-            self.assertEqual(verdict(text), (None, None))
-        self.assertEqual(verdict(ok + "\n\x1b[31mVERDICT: REJECT\x1b[0m\r\nSUMMARY: 错误\n"),
-                         ("REJECT", "错误"))
+    def test_parser_requires_terminating_result(self):
+        ok = review_reply(summary="ok")
+        for text in ["", "PASS", ok + "\nmore", ok + "\n" + ok, "VERDICT: PASS\nSUMMARY: ok",
+                     review_reply(summary="   ")]:
+            with self.assertRaises(ValueError):
+                parse_result(text.encode(), "REVIEW")
+        reply = "\x1b[31m" + review_reply("REJECT", "错误").replace("\n", "\r\n") + "\x1b[0m\n"
+        self.assertEqual(parse_result(reply.encode(), "REVIEW")["verdict"], "REJECT")
 
     def test_role_defaults_and_invalid_selection(self):
         from src.config import load_config
@@ -477,7 +481,7 @@ review = {runner = "codex_cli", model = "custom-review"}
             self.assertRegex(json_section.group(0), rf"`wb\s+{re.escape(cmd)}\b[^`]*--json")
 
 
-PASS_VERDICT = "VERDICT: PASS\nSUMMARY: 审查通过"
+PASS_VERDICT = review_reply(summary="审查通过")
 SNAPSHOT_KEYS = {
     "run_id", "project", "status", "current_step", "current_task_id",
     "done", "total", "pause_reason", "tasks",
@@ -566,6 +570,24 @@ full = {argv(final)}
         self.assertNotIn("\x1b", raw)
         return json.loads(raw)
 
+    def test_decision_json_and_status(self):
+        _, out, _ = self._invoke(["init", "--tasks", str(self.draft), "--json"])
+        rid = self._parse_json_line(out)["data"]["run_id"]
+        runner = _MockRunner([impl_reply("NEED_DECISION", "请确认职责"), "WAIT"])
+        code, out, err = self._invoke(["run", rid, "--json"], factory=runner.factory)
+        self.assertEqual((code, err), (2, ""))
+        data = self._parse_json_line(out)["data"]
+        self.assertEqual(set(data), SNAPSHOT_KEYS)
+        self.assertEqual(data["pause_reason"], "need_decision")
+        _, out, _ = self._invoke(["status", rid])
+        self.assertIn("请确认职责", out)
+        self.assertIn("--from implement --reason", out)
+        self.assertNotIn("wb approve", out)
+        code, out, err = self._invoke(["run", rid, "--from", "implement", "--reason", "使用原规则",
+                                      "--runner", "gui_manual", "--json"], factory=runner.factory)
+        self.assertEqual((code, err), (3, ""))
+        self.assertEqual(self._parse_json_line(out)["data"]["status"], "WAITING_MANUAL")
+
     def test_json_lifecycle_repair_terminal_and_no_progress(self):
         # 在 init 前配置 final 套件：只有最终文件内容为 fixed 时通过，便于触发 FINAL 失败与修复任务 R1
         self._configure(
@@ -627,7 +649,7 @@ full = {argv(final)}
         self.put("a.txt", "v1")
         fail_final_runner = _MockRunner([
             PASS_VERDICT,
-            lambda: (self.put("a.txt", "v2"), "ok")[1],
+            lambda: (self.put("a.txt", "v2"), impl_reply())[1],
             PASS_VERDICT,
         ])
         with patch("src.cli.Progress", side_effect=AssertionError("JSON 模式不应启动 Progress")):
@@ -650,7 +672,7 @@ full = {argv(final)}
 
         # 启动修复任务 R1 并完成
         repair_runner = _MockRunner([
-            lambda: (self.put("a.txt", "fixed"), "ok")[1],
+            lambda: (self.put("a.txt", "fixed"), impl_reply())[1],
             PASS_VERDICT,
         ])
         with patch("src.cli.Progress", side_effect=AssertionError("JSON 模式不应启动 Progress")):
@@ -991,7 +1013,7 @@ full = {argv(final)}
             self.assertEqual(self._parse_json_line(s_out)["data"]["status"], "READY", idx)
 
             runner = _MockRunner([
-                lambda i=idx: (self.put("a.txt", f"fixed-{i}"), "ok")[1],
+                lambda i=idx: (self.put("a.txt", f"fixed-{i}"), impl_reply())[1],
                 PASS_VERDICT,
             ])
             r_code, r_out, r_err = self._invoke(["run", rid, "--json"], factory=runner.factory)
@@ -1152,7 +1174,7 @@ full = {argv_ok}
 
         # DONE 终态重试：返回 DONE 且不重新加仓库锁
         pass_runner = _MockRunner([
-            lambda: (self.put("a.txt", "done-v1"), "ok")[1],
+            lambda: (self.put("a.txt", "done-v1"), impl_reply())[1],
             PASS_VERDICT,
         ])
         code, _, _ = self._invoke(["run", rid, "--json"], factory=pass_runner.factory)
@@ -1450,7 +1472,7 @@ full = {argv_ok}
         self.assertEqual(e, "")
         rid_wait = self._parse_json_line(o)["data"]["run_id"]
 
-        r_wait = _MockRunner([lambda: (self.put("a.txt", "wait-v1\n"), "ok")[1], "WAIT"])
+        r_wait = _MockRunner([lambda: (self.put("a.txt", "wait-v1\n"), impl_reply())[1], "WAIT"])
         c, o, e = self._invoke(["run", rid_wait, "--json"], factory=r_wait.factory)
         self.assertEqual(c, 3, o)
         self.assertEqual(e, "")
@@ -1488,8 +1510,8 @@ full = {argv_ok}
         rid_blocked = self._parse_json_line(o)["data"]["run_id"]
 
         r_blocked = _MockRunner([
-            lambda: (self.put("a.txt", "blocked-v1\n"), "ok")[1],
-            "VERDICT: BLOCKED\nSUMMARY: 需人工核查",
+            lambda: (self.put("a.txt", "blocked-v1\n"), impl_reply())[1],
+            review_reply("BLOCKED", "需人工核查", coverage="NONE"),
         ])
         c, o, e = self._invoke(["run", rid_blocked, "--json"], factory=r_blocked.factory)
         self.assertEqual(c, 2, o)
@@ -1553,8 +1575,8 @@ full = {argv_ok}
             self.assertEqual(obj["error"]["code"], "result_not_ready")
 
         runner = _MockRunner([
-            lambda: (self.put("a.txt", "done\n"), "ok")[1],
-            "VERDICT: PASS\nSUMMARY: 好",
+            lambda: (self.put("a.txt", "done\n"), impl_reply())[1],
+            review_reply(summary="好"),
         ])
         c, o, _ = self._invoke(["run", rid, "--json"], factory=runner.factory)
         self.assertEqual(c, 0, o)

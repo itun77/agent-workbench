@@ -19,15 +19,22 @@ if __package__:
 else:
     from test_git_ops import GitFixture
 
-PASS = "VERDICT: PASS\nSUMMARY: 已独立核对"
-REQUEST_CONTROL = "EVIDENCE: REGRESSION\nVERDICT: BLOCKED\nSUMMARY: 需要对照"
-REJECT = "具体问题\nVERDICT: REJECT\nSUMMARY: 需要改动"
-INVALID_COVERAGE = (
-    ("incomplete", "COVERAGE: PARTIAL\n"),
-    ("misplaced", "COVERAGE: FULL\n中间多了一行\n"),
-    ("duplicate", "COVERAGE: FULL\nCOVERAGE: FULL\n"),
-    ("conflict", "COVERAGE: PARTIAL\nCOVERAGE: FULL\n"),
-)
+
+def result_block(**fields):
+    return "<WB_RESULT>\n" + json.dumps(fields, ensure_ascii=False) + "\n</WB_RESULT>"
+
+
+def review_reply(verdict="PASS", summary="已独立核对", *, coverage="FULL", escalate="NONE", evidence="NONE"):
+    return result_block(verdict=verdict, coverage=coverage, escalate=escalate, evidence=evidence, summary=summary)
+
+
+def impl_reply(action="DONE", summary="已实施"):
+    return result_block(action=action, summary=summary)
+
+
+PASS = review_reply()
+REQUEST_CONTROL = review_reply("BLOCKED", "需要对照", coverage="NONE", evidence="REGRESSION")
+REJECT = "具体问题\n" + review_reply("REJECT", "需要改动", coverage="NONE")
 
 
 def check_evidence_order(case, r2_impl, r2_review):
@@ -61,6 +68,8 @@ class FakeRunner:
             code, text = action
         else:
             code, text = 0, action
+            if step == "IMPLEMENT" and "<WB_RESULT>" not in text:
+                text += "\n" + impl_reply()
         output_file.write_text(text, encoding="utf-8")
         return RunResult("FAILED" if code else "OK", code, output_file, 0.1)
 
@@ -155,6 +164,445 @@ full = {argv(final)}
             self.put(name, value)
             return reply
         return edit
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_json_receipt_truncated_implementation_example(self):
+        self.init()
+        example = "历史示例\n~~~json\n" + impl_reply()
+        self.fake.actions = [self.change("edit", reply=(0, example)), "WAIT"]
+        state = self.execute()
+        self.assertEqual(state["pause_reason"], "runner_failed")
+        self.assertEqual([e["step"] for e in state["tasks"]["T1"]["history"]], ["IMPLEMENT"])
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_json_receipt_truncated_review_example(self):
+        self.init()
+        example = "历史示例\n```text\n" + PASS
+        self.fake.actions = [self.change("edit"), example,
+                             example + "\n````\n" + review_reply(summary="正式裁决")]
+        self.assertEqual(self.execute()["pause_reason"], "verdict_parse_failed")
+        done = self.execute(from_step="review")
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(done["tasks"]["T1"]["review_summary"], "正式裁决")
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_json_receipt_pass_and_old_review_rejected(self):
+        self.init()
+        self.fake.actions = [self.change("a", reply=impl_reply()), "VERDICT: PASS\nSUMMARY: old"]
+        self.assertEqual(self.execute()["pause_reason"], "verdict_parse_failed")
+        self.fake.actions = [review_reply(coverage="NONE"), review_reply()]
+        blocked = self.execute(from_step="review")
+        self.assertEqual(blocked["pause_reason"], "review_blocked")
+        self.assertIn("FULL", blocked["pause_detail"])
+        self.assertEqual(self.execute(from_step="review")["status"], "DONE")
+
+    def test_json_receipt_invalid_implementation_never_tests(self):
+        self.init()
+        for value, raw in (("a", "ACTION: NEED_DECISION\nSUMMARY: old"), ("b", ""),
+                           ("c", impl_reply() + "\n" + impl_reply()), ("d", review_reply())):
+            self.fake.actions = [self.change(value, reply=(0, raw)), "WAIT"]
+            s = self.execute()
+            self.assertEqual(s["pause_reason"], "runner_failed")
+            self.assertFalse(any(e["step"] == "TEST" for e in s["tasks"]["T1"]["history"]))
+
+    def test_json_receipt_invalid_manual_request_on_switch(self):
+        self.init()
+        self.fake.actions = ["WAIT", "WAIT"]
+        state = self.execute(runner="gui_manual")
+        receipt = self.folder / state["manual_pending"]["output"]
+        receipt.write_text("<WB_RESULT>\n{}", encoding="utf-8")
+        self.assertEqual(self.execute(runner="codex_cli")["pause_reason"], "runner_failed")
+        self.assertEqual(len(self.calls), 1)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_json_receipt_design_risk_with_blank_lines(self):
+        self.init()
+        reply = review_reply("REJECT", "设计冲突", escalate="DESIGN_RISK").replace(", ", ",\n\n")
+        self.fake.actions = [self.change("a", reply=impl_reply()), reply, "WAIT"]
+        state = self.execute()
+        self.assertEqual(state["pause_reason"], "need_decision")
+        self.assertEqual(len(self.calls), 2)
+
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_shared_context_implement_after_blocked(self):
+        self.init()
+        self.fake.actions = [self.change("a"), "入口未校验\n" + REJECT, self.change("b"),
+                             review_reply("BLOCKED", "缺少异常测试", coverage="NONE"), self.change("c"), PASS]
+        self.assertEqual(self.execute()["pause_reason"], "review_blocked")
+        self.assertEqual(self.execute(from_step="implement")["status"], "DONE")
+        for _, _, _, prompt in self.calls[-2:]:
+            self.assertEqual(prompt.count("入口未校验"), 1)
+            self.assertEqual(prompt.count("缺少异常测试"), 1)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_shared_context_actual_blocked_reason(self):
+        self.init()
+        bad = review_reply("PASS", "错误的通过结论", coverage="NONE")
+        self.fake.actions = [self.change("a"), REJECT, self.change("b"), bad, bad, self.change("c"), PASS]
+        paused = self.execute()
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        self.assertEqual(self.execute(from_step="review")["pause_reason"], "review_blocked")
+        self.assertEqual(self.execute(from_step="implement")["status"], "DONE")
+        for _, _, _, prompt in self.calls[-3:]:
+            self.assertNotIn("错误的通过结论", prompt)
+            self.assertIn(paused["pause_detail"], prompt)
+            self.assertEqual(prompt.count("具体问题"), 1)
+        self.assertEqual(paused["tasks"]["T1"]["history"][-1]["summary"], paused["pause_detail"])
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_shared_context_first_invalid_pass(self):
+        self.init()
+        bad = review_reply("PASS", "不可信的通过摘要", coverage="NONE")
+        self.fake.actions = [self.change("a"), bad, self.change("b"), PASS]
+        paused = self.execute()
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        self.assertEqual(self.execute(from_step="implement")["status"], "DONE")
+        for _, _, _, prompt in self.calls[-2:]:
+            self.assertIn(paused["pause_detail"], prompt)
+            self.assertNotIn("不可信的通过摘要", prompt)
+
+    def test_decision_request_before_no_changes(self):
+        from src.cli import commands
+
+        self.init(self.task, dict(self.task, id="T2"))
+        self.fake.actions = ["方案有冲突\n" + impl_reply("NEED_DECISION", "数据如何隔离？")]
+        s = self.execute()
+        self.assertEqual(s["pause_reason"], "need_decision")
+        self.assertIn("数据如何隔离", s["pause_detail"])
+        self.assertIn('--from implement --reason', commands(s)[0])
+        self.assertEqual(self.execute()["status"], "PAUSED")
+        for options in (dict(from_step="implement"), dict(from_step="implement", reason=" "),
+                        dict(from_step="test"), dict(from_step="review"), dict(action="approve", reason="跳过")):
+            with self.assertRaises(ValueError):
+                self.execute(**options)
+        self.fake.actions = [self.change("v1"), PASS, self.change("v2"), PASS]
+        s = self.execute(from_step="implement", reason="复用现有隔离模块")
+        self.assertEqual(s["status"], "DONE")
+        self.assertEqual(s["tasks"]["T1"]["round"], 1)
+        self.assertIn("复用现有隔离模块", self.calls[1][-1])
+        self.assertTrue(all("need_decision" not in item["execution_errors"]
+                            for item in statistics(self.home, "demo")[0]["implementation"]))
+        for call in self.calls[2:]:
+            self.assertNotIn("复用现有隔离模块", call[-1])
+
+    def test_decision_followup_keeps_design_after_size_confirmation(self):
+        self.configure(test="assert open('a.txt').read() == 'fixed'", limit=400000)
+        self.init()
+        self.fake.actions = [impl_reply("NEED_DECISION", "是否扩展结构？"),
+                             self.change("x" * 201000), self.change("fixed"), PASS]
+        self.assertEqual(self.execute()["pause_reason"], "need_decision")
+        s = self.execute(from_step="implement", reason="保留原结构")
+        self.assertEqual((s["current_step"], s["pause_reason"]), ("TEST", "need_decision"))
+        s = self.execute(from_step="implement", reason="接受当前规模")
+        self.assertEqual(s["status"], "DONE")
+        prompt = self.calls[2][-1]
+        for text in ("是否扩展结构？", "保留原结构", "接受当前规模"):
+            self.assertEqual(prompt.count(text), 1, text)
+            self.assertNotIn(text, self.calls[-1][-1])
+        self.assertLess(prompt.index("保留原结构"), prompt.index("接受当前规模"))
+
+    def test_decision_followup_manual_request_precedes_switch(self):
+        self.init()
+        self.fake.actions = ["WAIT", "WAIT"]
+        s = self.execute(runner="gui_manual")
+        self.put("a.txt", "partial")
+        receipt = self.folder / s["manual_pending"]["output"]
+        receipt.write_text(impl_reply("NEED_DECISION", "是否继续？"), encoding="utf-8")
+        s = self.execute(runner="codex_cli")
+        self.assertEqual((s["pause_reason"], s["pause_detail"]), ("need_decision", "是否继续？"))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual([e["step"] for e in s["tasks"]["T1"]["history"]], ["IMPLEMENT"])
+        self.fake.actions = [self.change("fixed"), PASS]
+        s = self.execute(from_step="implement", reason="按原方案继续")
+        self.assertEqual(s["status"], "DONE")
+        self.assertEqual(self.calls[1][1], "codex_cli")
+        self.assertIn("按原方案继续", self.calls[1][-1])
+
+    def test_decision_followup_long_final_request(self):
+        self.init()
+        summary = "核实边界" * 2000 + "后再决定"
+        reply = "实施记录\n" + impl_reply("NEED_DECISION", summary) + "\n\n"
+        self.fake.actions = [self.change("partial", reply=reply), PASS]
+        s = self.execute()
+        self.assertEqual((s["current_step"], s["pause_reason"]), ("IMPLEMENT", "need_decision"))
+        self.assertEqual(s["pause_detail"], summary)
+        self.assertEqual([e["step"] for e in s["tasks"]["T1"]["history"]], ["IMPLEMENT"])
+
+    def test_decision_manual_partial_and_scope(self):
+        self.init()
+        self.fake.actions = ["WAIT"]
+        s = self.execute(runner="gui_manual")
+        self.put("other.txt", "partial")
+        reply = impl_reply("NEED_DECISION", "核对边界")
+        (self.folder / s["manual_pending"]["output"]).write_text(reply, encoding="utf-8")
+        self.assertEqual(self.execute()["pause_reason"], "scope_violation")
+        s = self.execute(allow_scope_override=True, reason="只允许额外文件")
+        self.assertEqual(s["pause_reason"], "need_decision")
+        self.assertEqual([e["step"] for e in s["tasks"]["T1"]["history"] if e["step"] == "TEST"], [])
+        self.assertEqual((self.root / "other.txt").read_text(), "partial")
+        self.fake.actions = [self.change("done", "third.txt")]
+        s = self.execute(from_step="implement", reason="继续实施")
+        self.assertEqual(s["pause_reason"], "scope_violation")
+
+    def test_decision_design_risk_preserves_review(self):
+        body = "".join(f"line_{i}\n" for i in range(80))
+        self.init()
+        self.fake.actions = [
+            self.change(body), review_reply("REJECT", "入口 A"),
+            self.change(body.replace("line_1\n", "fixed\n")),
+            "入口 B 仍有相同缺陷\n" + review_reply("REJECT", "共同原因", escalate="DESIGN_RISK"),
+            "WAIT",
+        ]
+        s = self.execute()
+        self.assertEqual(s["pause_reason"], "need_decision")
+        self.assertIn("共同原因", s["pause_detail"])
+        self.assertEqual(len(self.calls), 4)
+        self.fake.actions = [self.change(body.replace("line_2\n", "also fixed\n")), PASS]
+        s = self.execute(from_step="implement", reason="两个入口都复用原规则")
+        self.assertEqual(s["status"], "DONE")
+        self.assertIn("两个入口都复用原规则", self.calls[4][-1])
+        reviews = [e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
+        self.assertEqual([e["review_mode"] for e in reviews], ["full", "incremental", "incremental"])
+        self.assertGreater(reviews[1]["cumulative_diff_bytes"], reviews[1]["diff_bytes"])
+        self.assertEqual(reviews[2]["review_base_seq"], reviews[1]["seq"])
+
+    def test_decision_conflicting_pass(self):
+        self.init()
+        self.fake.actions = [self.change("ok", reply="ACTION: NEED_DECISION\nSUMMARY: 示例\n完成\n" + impl_reply()),
+                             review_reply(escalate="DESIGN_RISK")]
+        self.assertEqual(self.execute()["pause_reason"], "review_blocked")
+
+    def test_decision_large_test_failure(self):
+        self.configure(test="assert open('a.txt').read().startswith('ok')", limit=400000)
+        self.init()
+        self.fake.actions = [self.change("x" * 201000), "WAIT"]
+        s = self.execute()
+        self.assertEqual(s["pause_reason"], "need_decision")
+        self.assertEqual(s["current_step"], "TEST")
+        self.assertEqual(len(self.calls), 1)
+        self.fake.actions = [self.change("y" * 201000), self.change("ok"), PASS]
+        s = self.execute(from_step="implement", reason="继续按原方案返工")
+        self.assertEqual(s["status"], "DONE")
+        self.assertEqual(s["tasks"]["T1"]["round"], 3)
+        self.assertIn("上次失败日志", self.calls[1][-1])
+
+    def test_decision_large_folded_review(self):
+        self.configure(limit=10000)
+        self.init(dict(self.task, allowed_files=["a.txt", "values.json"]))
+        def edit():
+            self.put("values.json", json.dumps(["v" * 205000]))
+            self.put("a.txt", "v1")
+            self.put("auto.lock", "g" * 50000)
+            return "完成"
+        self.fake.actions = [edit, REJECT, "WAIT"]
+        s = self.execute()
+        self.assertEqual(s["pause_reason"], "need_decision")
+        review = s["tasks"]["T1"]["history"][-1]
+        self.assertLess(review["diff_bytes"], 10000)
+        self.assertLess(review["code_diff_bytes"], 1000)
+        self.assertGreater(review["data_diff_bytes"], 205000)
+        self.assertEqual(review["cumulative_diff_bytes"], review["code_diff_bytes"] + review["data_diff_bytes"])
+        self.fake.actions = [self.change("v2"), PASS]
+        self.assertEqual(self.execute(from_step="implement", reason="按原方案继续")["status"], "DONE")
+
+    def test_decision_rollback_gate_cannot_bypass(self):
+        self.init()
+        self.fake.actions = [self.change("partial", reply=impl_reply("NEED_DECISION", "如何继续")), "WAIT"]
+        self.assertEqual(self.execute()["pause_reason"], "need_decision")
+        self.git("add", "a.txt")
+        self.assertEqual(self.execute("rollback")["pause_reason"], "index_changed")
+        self.git("restore", "--staged", "a.txt")
+        self.assertEqual(self.execute()["pause_reason"], "need_decision")
+        self.assertEqual(len(self.calls), 1)
+        self.execute(from_step="implement", reason="沿用现有结构")
+        self.assertIn("如何继续", self.calls[-1][-1])
+        self.assertIn("沿用现有结构", self.calls[-1][-1])
+        self.execute("rollback")
+        self.fake.actions = [self.change("fixed"), PASS]
+        self.assertEqual(self.execute()["status"], "DONE")
+        self.assertNotIn("沿用现有结构", self.calls[-2][-1])
+
+    def test_decision_new_risk_after_size_confirmation_and_budget(self):
+        self.configure(budget=1, limit=400000)
+        self.init()
+        risk = review_reply("REJECT", "设计存在冲突", coverage="NONE", escalate="DESIGN_RISK")
+        self.fake.actions = [self.change("x" * 201000), REJECT,
+                             self.change("y" * 201000), risk, self.change("small"), REJECT]
+        self.assertEqual(self.execute()["pause_reason"], "need_decision")
+        s = self.execute(from_step="implement", reason="接受当前规模")
+        self.assertEqual(s["pause_reason"], "need_decision")
+        self.assertIn("设计存在冲突", s["pause_detail"])
+        s = self.execute(from_step="implement", reason="仍按原方案")
+        self.assertEqual(s["pause_reason"], "max_revisions")
+        self.assertEqual(s["tasks"]["T1"]["round"], 3)
+
+    def test_decision_large_pass_and_internal_levels(self):
+        self.configure(limit=400000)
+        self.init()
+        self.fake.actions = [self.change("x" * 101000), REJECT, self.change("y" * 151000), REJECT,
+                             self.change("z" * 230000), PASS]
+        s = self.execute()
+        self.assertEqual(s["status"], "DONE")
+        reviews = [e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
+        self.assertEqual([e["size_level"] for e in reviews], ["notice", "warning", "high"])
+        self.assertLess(reviews[-1]["cumulative_diff_bytes"], 231000)
+
+    def test_risk_scope_growth_from_last_confirmation(self):
+        self.configure(test="raise SystemExit(1)", budget=5, limit=500000)
+        self.init()
+        self.fake.actions = [self.change("x" * n) for n in (215000, 245000, 314999, 315000, 415000)] + ["WAIT"]
+        first = self.execute()
+        self.assertEqual(first["pause_reason"], "need_decision")
+        start = first["tasks"]["T1"]["history"][-1]["cumulative_diff_bytes"]
+        second = self.execute(from_step="implement", reason="接受当前规模", runner="codex_cli")
+        self.assertEqual(second["pause_reason"], "need_decision")
+        t = second["tasks"]["T1"]
+        self.assertEqual(t["confirmed_size_bytes"], start)
+        sizes = [e["cumulative_diff_bytes"] for e in t["history"] if e["step"] == "TEST"]
+        self.assertEqual(sizes, [start, start + 30000, start + 99999, start + 100000])
+        third = self.execute(from_step="implement", reason="确认新增规模")
+        self.assertEqual(third["pause_reason"], "need_decision")
+        self.assertEqual(third["tasks"]["T1"]["confirmed_size_bytes"], start + 100000)
+        self.assertEqual(len(self.calls), 5)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_design_does_not_extend_size(self):
+        self.configure(budget=4, limit=500000)
+        self.init()
+        risk = review_reply("REJECT", "入口规则不一致", coverage="NONE", escalate="DESIGN_RISK")
+        self.fake.actions = [self.change("x" * 215000), REJECT, self.change("x" * 280000), risk,
+                             self.change("x" * 315000), risk, self.change("x" * 330000), PASS]
+        first = self.execute()
+        start = first["tasks"]["T1"]["history"][-1]["cumulative_diff_bytes"]
+        design = self.execute(from_step="implement", reason="接受当前规模")
+        self.assertIn("入口规则不一致", design["pause_detail"])
+        self.assertNotIn("累计差异", design["pause_detail"])
+        both = self.execute(from_step="implement", reason="沿用原设计")
+        self.assertIn("入口规则不一致", both["pause_detail"])
+        self.assertIn("累计差异", both["pause_detail"])
+        self.assertEqual(both["tasks"]["T1"]["confirmed_size_bytes"], start)
+        done = self.execute(from_step="implement", reason="确认设计及规模")
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(done["tasks"]["T1"]["confirmed_size_bytes"], start + 100000)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_drop_and_rollback(self):
+        self.configure(budget=4, limit=400000)
+        self.init()
+        self.fake.actions = [self.change("x" * 210000), REJECT, self.change("small"), REJECT,
+                             self.change("y" * 211000), REJECT]
+        self.assertEqual(self.execute()["pause_reason"], "need_decision")
+        again = self.execute(from_step="implement", reason="第一次确认")
+        self.assertEqual(again["pause_reason"], "need_decision")
+        self.assertNotIn("confirmed_size_bytes", again["tasks"]["T1"])
+        self.fake.actions = ["WAIT"]
+        waiting = self.execute(from_step="implement", reason="第二次确认")
+        self.assertIn("confirmed_size_bytes", waiting["tasks"]["T1"])
+        self.assertNotIn("confirmed_size_bytes", self.execute("rollback")["tasks"]["T1"])
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_full_review_keeps_latest_rejection(self):
+        self.init()
+        blocked = "内部补证细节\n" + review_reply("BLOCKED", "缺少用例记录", coverage="NONE")
+        self.fake.actions = [self.change("a"), "已解决项\n" + REJECT,
+                             self.change("b"), "入口遗漏项\n" + REJECT,
+                             self.change("c"), blocked, blocked, PASS]
+        self.assertEqual(self.execute()["pause_reason"], "review_blocked")
+        self.assertEqual(self.execute(from_step="review")["pause_reason"], "review_blocked")
+        done = self.execute(from_step="review")
+        self.assertEqual(done["status"], "DONE")
+        for call in self.calls[-2:]:
+            prompt = call[-1]
+            self.assertEqual(prompt.count("入口遗漏项"), 1)
+            self.assertEqual(prompt.count("缺少用例记录"), 1)
+            self.assertNotIn("已解决项", prompt)
+            self.assertNotIn("内部补证细节", prompt)
+        reviews = [e for e in done["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
+        self.assertTrue(all(e["review_mode"] == "full" for e in reviews))
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_full_review_after_bad_receipt(self):
+        self.init()
+        self.fake.actions = [self.change("a"), "首轮有效问题\n" + REJECT, self.change("b"),
+                             "错误格式回执", PASS]
+        self.assertEqual(self.execute()["pause_reason"], "verdict_parse_failed")
+        self.assertEqual(self.execute(from_step="review")["status"], "DONE")
+        self.assertEqual(self.calls[-1][-1].count("首轮有效问题"), 1)
+        self.assertNotIn("错误格式回执", self.calls[-1][-1])
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_unverified_rejection_after_blocked(self):
+        self.init()
+        self.fake.actions = [self.change("a"), REJECT, self.change("b"),
+                             review_reply("BLOCKED", "需补证", coverage="NONE"), PASS]
+        state = self.execute()
+        rejection = next(e for e in state["tasks"]["T1"]["history"] if e["verdict"] == "REJECT")
+        receipt = self.folder / rejection["output"]
+        receipt.write_text("伪造内容\n" + REJECT, encoding="utf-8")
+        self.assertEqual(self.execute(from_step="review")["pause_reason"], "review_blocked")
+        receipt.unlink()
+        self.assertEqual(self.execute(from_step="review")["pause_reason"], "review_blocked")
+        self.assertEqual(len(self.calls), 4)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_partial_rejection_removed_while_waiting_for_review(self):
+        self.init()
+        self.fake.actions = [self.change("first"), REJECT, self.change("fixed"), "WAIT"]
+        waiting = self.execute()
+        task = waiting["tasks"]["T1"]
+        receipt = self.folder / task["last_review"]
+        original = receipt.read_bytes()
+        receipt.unlink()
+        (self.folder / waiting["manual_pending"]["output"]).write_text(PASS, encoding="utf-8")
+
+        paused = self.execute()
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        self.assertIn("回执缺失", paused["pause_detail"])
+        self.assertIsNone(paused["tasks"]["T1"]["done_tree"])
+        receipt.write_bytes(original)
+        self.fake.actions = [PASS]
+        done = self.execute(from_step="review")
+        self.assertEqual(done["status"], "DONE")
+        reviews = [e for e in done["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
+        self.assertTrue(all(e["review_mode"] == "full" for e in reviews))
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_partial_rejection_changed_during_implementation(self):
+        self.init()
+
+        def edit():
+            task = json.loads(self.state_path.read_bytes())["tasks"]["T1"]
+            (self.folder / task["last_review"]).write_text("改写\n" + REJECT, encoding="utf-8")
+            self.put("a.txt", "fixed")
+            return impl_reply()
+
+        self.fake.actions = [self.change("first"), REJECT, edit]
+        paused = self.execute()
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        self.assertIn("校验摘要不符", paused["pause_detail"])
+        self.assertEqual(sum(e["step"] == "TEST" for e in paused["tasks"]["T1"]["history"]), 1)
+
+    @patch("src.engine.run_test", passing_suite)
+    def test_risk_scope_quoted_full_verdict(self):
+        self.init()
+        example = "历史示例\n```text\n" + review_reply("REJECT", "曾有冲突", escalate="DESIGN_RISK") + "\n```\n"
+        self.fake.actions = [self.change("ok"), example + PASS]
+        self.assertEqual(self.execute()["status"], "DONE")
+
+    def test_risk_scope_quoted_escalation_allows_control(self):
+        self.prepare_regression(required=False)
+        self.fake.actions = [self.write_fix, "历史记录\n    \"escalate\": \"DESIGN_RISK\"\n" + REQUEST_CONTROL, PASS]
+        state = self.execute(profile="codex")
+        self.assertEqual(state["status"], "DONE")
+        self.assertIn("回归对照", self.calls[-1][-1])
+
+    def test_decision_size_levels(self):
+        from src.engine import size_level
+
+        for size, expected in [(99999, "normal"), (100000, "notice"), (149999, "notice"),
+                               (150000, "warning"), (199999, "warning"), (200000, "high")]:
+            self.assertEqual(size_level(size), expected)
 
     def test_two_tasks_final_and_history(self):
         s = self.init(self.task, dict(self.task, id="T2"))
@@ -287,7 +735,7 @@ full = {argv(final)}
                             "p.write_text('generated'); assert not pathlib.Path('fail.local').exists()",
                        budget=0)
         self.init()
-        self.fake.actions = [self.change("v1"), "VERDICT: BLOCKED\nSUMMARY: 需要确认"]
+        self.fake.actions = [self.change("v1"), review_reply("BLOCKED", "需要确认", coverage="NONE")]
         s = self.execute()
         self.assertEqual(s["pause_reason"], "review_blocked")
         self.assertEqual(len([e for e in s["tasks"]["T1"]["history"] if e["step"] == "TEST"]), 2)
@@ -357,7 +805,7 @@ full = {argv(final)}
         self.put("a.txt", "v2")
         with self.assertRaises(ValueError):
             self.execute("approve", reason="换过版本")
-        self.fake.actions = ["VERDICT: BLOCKED\nSUMMARY: 需要审批"]
+        self.fake.actions = [review_reply("BLOCKED", "需要审批", coverage="NONE")]
         s = self.execute(from_step="review")
         self.assertEqual(s["pause_reason"], "review_blocked")
         self.assertTrue((self.folder / "T1/04_test_unit.log").exists())
@@ -585,7 +1033,7 @@ full = {argv(final)}
 
     def test_wb3_evidence_retry_once(self):
         self.prepare_regression(required=False)
-        blocked = "EVIDENCE: REGRESSION\nVERDICT: BLOCKED\nSUMMARY: 缺少失败记录"
+        blocked = review_reply("BLOCKED", "缺少失败记录", coverage="NONE", evidence="REGRESSION")
         self.fake.actions = [self.write_fix, blocked, blocked]
         s = self.execute(profile="codex")
         self.assertEqual(s["pause_reason"], "review_blocked")
@@ -609,6 +1057,31 @@ full = {argv(final)}
         self.assertEqual(control["candidate"], s["final"]["tree"])
         self.assertEqual(control["code"], 1)
         self.assertFalse(self.lock.exists())
+
+    def test_control_failure_reason_reaches_both_roles(self):
+        self.prepare_regression(required=False)
+
+        def weak_test():
+            self.put("a.txt", "changed")
+            self.put("tests/test_app.py", "assert True\n")
+            return impl_reply()
+
+        self.fake.actions = [self._initial_broken_value, REJECT, weak_test, REQUEST_CONTROL,
+                             self.write_fix, review_reply("BLOCKED", "缺少其他证据", coverage="NONE"), PASS]
+        paused = self.execute(profile="codex")
+        self.assertEqual(paused["pause_reason"], "review_blocked")
+        detail = paused["pause_detail"]
+        self.assertIn("旧代码未复现明确的断言失败", detail)
+        blocked = self.execute(from_step="implement")
+        self.assertEqual(blocked["pause_detail"], "缺少其他证据")
+        for _, _, _, prompt in self.calls[-2:]:
+            self.assertEqual(prompt.count(detail), 1)
+            self.assertIn("具体问题", prompt)
+            self.assertNotIn("需要对照", prompt)
+        self.assertEqual(paused["tasks"]["T1"]["history"][-1]["summary"], detail)
+        self.assertEqual(self.execute(from_step="review")["status"], "DONE")
+        self.assertIn("缺少其他证据", self.calls[-1][-1])
+        self.assertNotIn(detail, self.calls[-1][-1])
 
     def test_wb3_inconclusive_baseline_cannot_pass(self):
         self.prepare_regression()
@@ -655,7 +1128,7 @@ full = {argv(final)}
             def run(self_inner, prompt, workdir, output_file, model, timeout_sec, step):
                 if step == "IMPLEMENT":
                     self.put("a.txt", "fixed")
-                    output_file.write_text("done", encoding="utf-8")
+                    output_file.write_text(impl_reply(), encoding="utf-8")
                     return RunResult("OK", 0, output_file, 0.1)
                 seen.append({
                     "workdir": workdir,
@@ -745,7 +1218,7 @@ full = {argv(final)}
             self.put("a.txt", "fixed")
             return "impl"
 
-        blocked = "EVIDENCE: REGRESSION\nVERDICT: BLOCKED\nSUMMARY: 尚缺回归对照证据"
+        blocked = review_reply("BLOCKED", "尚缺回归对照证据", coverage="NONE", evidence="REGRESSION")
         self.fake.actions = [broken, blocked]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1146,7 +1619,7 @@ full = {argv(final)}
         # 模拟旧版引擎留下的暂停状态（无 last_rejected_tree / retry_base_tree 字段）
         self.prepare_new_module()
 
-        pause = "VERDICT: BLOCKED\nSUMMARY: 暂停"
+        pause = review_reply("BLOCKED", "暂停", coverage="NONE")
         self.fake.actions = [self.write_initial_app, REJECT, self.write_fixed_app, pause]
         s = self.execute(profile="codex")
         self.assertEqual(s["status"], "PAUSED")
@@ -1199,7 +1672,7 @@ full = {argv(final)}
         s_rej = self.execute(profile="codex")
         self.assertEqual(s_rej["tasks"]["T1"]["round"], 2)
         self.execute("rollback")
-        # 回滚后重新实施首轮并收到 EVIDENCE: REGRESSION：应视作无有效驳回快照而跳过自动补测
+        # 回滚后重新实施首轮并收到 evidence 为 REGRESSION：应视作无有效驳回快照而跳过自动补测
         self.fake.actions = [self.write_app, REQUEST_CONTROL]
         s_after = self.execute()
         self.assertEqual(s_after["pause_reason"], "review_blocked")
@@ -1422,8 +1895,8 @@ full = {argv(final)}
             (self.root / "a.txt").rename(self.root / "a.json")
             self.put("b.json", json.dumps("b" * 8192))
             return "done"
-        self.fake.actions = [self.change(json.dumps("a" * 49152)), "COVERAGE: FULL\n" + PASS,
-                             rename, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [self.change(json.dumps("a" * 49152)), PASS,
+                             rename, PASS]
         s = self.execute()
         self.assertEqual(s["pause_reason"], "diff_too_large")
         self.assertEqual(s["status"], "PAUSED")
@@ -1446,7 +1919,7 @@ full = {argv(final)}
         pending = state["manual_pending"]
         packet = Path(pending["packet"])
         packet.write_bytes(packet.read_bytes()[:-30])
-        (self.folder / pending["output"]).write_text("COVERAGE: FULL\n" + PASS, encoding="utf-8")
+        (self.folder / pending["output"]).write_text(PASS, encoding="utf-8")
         self.assertEqual(self.execute()["pause_reason"], "review_blocked")
 
     def test_c3_manual_multiple_files(self):
@@ -1472,7 +1945,7 @@ full = {argv(final)}
 
         output = self.folder / event["output"]
         output.with_suffix(".patch").write_bytes(b"damaged")
-        output.write_text("COVERAGE: FULL\n" + PASS, encoding="utf-8")
+        output.write_text(PASS, encoding="utf-8")
         result = self.execute()
         self.assertEqual(result["pause_reason"], "review_blocked")
         self.assertIn("补丁", result["pause_detail"])
@@ -1502,7 +1975,7 @@ full = {argv(final)}
             self.put("big.json", json.dumps(["data" * 100] * 100))
             self.put("auto.lock", "generated\n" * 6000)
             return "done"
-        self.fake.actions = [edit, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [edit, PASS]
         state = self.execute()
         self.assertEqual(state["status"], "DONE")
         event = next(e for e in state["tasks"]["T1"]["history"] if e["step"] == "REVIEW")
@@ -1542,8 +2015,8 @@ full = {argv(final)}
                     self.assertEqual(delta.count(b"+second"), 6000)
             return original(prompt, workdir, *args)
         self.fake.run = inspect
-        self.fake.actions = [self.change("first\n" * 7000), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 修正",
-                             self.change("second\n" * 6000, "b.py"), "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [self.change("first\n" * 7000), review_reply("REJECT", "修正"),
+                             self.change("second\n" * 6000, "b.py"), PASS]
         state = self.execute()
         self.assertEqual(state["status"], "DONE")
         self.assertIn("round_diff.patch", self.calls[-1][3])
@@ -1554,7 +2027,7 @@ full = {argv(final)}
             '[roles.review]\nrunner = "codex_cli"\nmodel = "demo"\n', encoding="utf-8")
         self.configure(limit=4096)
         self.init()
-        self.fake.actions = [self.change("line of code\n" * 4000), PASS]
+        self.fake.actions = [self.change("line of code\n" * 4000), review_reply(coverage="NONE")]
         state = self.execute()
         self.assertEqual(state["pause_reason"], "review_blocked")
         self.assertIn("按需审查", self.calls[-1][3])
@@ -1573,7 +2046,7 @@ full = {argv(final)}
             self.put("big.json", big_payload)
             return "done"
 
-        self.fake.actions = [edit, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [edit, PASS]
         s = self.execute()
         self.assertEqual(s["status"], "DONE")
         review_prompt = self.calls[1][3]
@@ -1639,7 +2112,7 @@ full = {argv(final)}
             self.put("big.json", big_payload)
             return "done"
 
-        self.fake.actions = [edit, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [edit, PASS]
         s = self.execute()
         self.assertEqual(s["status"], "DONE")
         review_prompt = self.calls[1][3]
@@ -1687,7 +2160,7 @@ full = {argv(final)}
         self.assertIn("已自动折叠的数据差异", packet)
         self.assertIn('"path": "big.json"', packet)
         self.assertNotIn("diff --git a/big.json", packet)
-        (self.folder / s2["manual_pending"]["output"]).write_text("COVERAGE: FULL\n" + PASS, encoding="utf-8")
+        (self.folder / s2["manual_pending"]["output"]).write_text(PASS, encoding="utf-8")
         s3 = Engine(self.engine, make_runner, home=self.home).execute(self.rid)
         self.assertEqual(s3["status"], "DONE")
 
@@ -1717,7 +2190,7 @@ full = {argv(final)}
         self.fake.run = inspect_copy
         self.fake.actions = [
             self.change(after_json, "data.json"),
-            "审查副本无旧版本历史，无法核对修改差异\nVERDICT: BLOCKED\nSUMMARY: 缺少旧版本差异证据",
+            "审查副本无旧版本历史，无法核对修改差异\n" + review_reply("BLOCKED", "缺少旧版本差异证据", coverage="NONE"),
         ]
         s = self.execute()
         self.assertEqual(s["status"], "PAUSED")
@@ -1752,7 +2225,7 @@ full = {argv(final)}
             self.put("c.json", new_big)
             return "done"
 
-        self.fake.actions = [rename_and_add, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [rename_and_add, PASS]
         s = self.execute()
         self.assertEqual(s["status"], "DONE")
         review_prompt = self.calls[1][3]
@@ -1783,7 +2256,7 @@ full = {argv(final)}
             self.put("e.json", new_big)
             return "done"
 
-        self.fake.actions = [rename_modify_and_add, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [rename_modify_and_add, PASS]
         s2 = self.execute()
         self.assertEqual(s2["status"], "DONE")
         review_prompt2 = self.calls[-1][3]
@@ -1815,7 +2288,7 @@ full = {argv(final)}
         # 上限仅够纯正文而不含标题与换行时必须暂停
         self.configure(limit=raw_text_len)
         self.init(task)
-        self.fake.actions = [self.change(big_payload, "big.json"), "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [self.change(big_payload, "big.json"), PASS]
         s1 = self.execute()
         self.assertEqual(s1["status"], "PAUSED")
         self.assertEqual(s1["pause_reason"], "diff_too_large")
@@ -1856,7 +2329,7 @@ full = {argv(final)}
         # 预算不含 generated_files 统计段时必须暂停
         self.configure(limit=without_stats)
         self.init(task)
-        self.fake.actions = [edit, "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [edit, PASS]
         s1 = self.execute()
         self.assertEqual(s1["status"], "PAUSED")
         self.assertEqual(s1["pause_reason"], "diff_too_large")
@@ -2046,7 +2519,7 @@ full = {argv(final)}
         )
         self.calls.clear()
         self.init(task_fold)
-        self.fake.actions = [lambda: (self.put("a.txt", "ok\n"), self.put("big.json", big_json), "done")[-1], "COVERAGE: FULL\n" + PASS]
+        self.fake.actions = [lambda: (self.put("a.txt", "ok\n"), self.put("big.json", big_json), "done")[-1], PASS]
         s_folded = self.execute()
         self.assertEqual(s_folded["status"], "DONE")
         self.assertIn("已自动折叠的数据差异", self.calls[1][3])
@@ -2428,9 +2901,9 @@ full = {argv(final)}
             saved["path"] = self.folder / task["last_review"]
             saved["raw"] = saved["path"].read_bytes()
             (self.folder / task["last_review"]).write_text("changed", encoding="utf-8")
-            return "COVERAGE: FULL\n" + PASS
+            return PASS
 
-        self.fake.actions = [self.change(body), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 修复",
+        self.fake.actions = [self.change(body), review_reply("REJECT", "修复"),
                              self.change(body + "fix\n"), review]
         self.assertEqual(self.execute()["pause_reason"], "review_blocked")
         saved["path"].write_bytes(saved["raw"])
@@ -2444,7 +2917,7 @@ full = {argv(final)}
             '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n', encoding="utf-8")
         self.init()
         body = "row\n" * 100
-        self.fake.actions = [self.change(body), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 修复",
+        self.fake.actions = [self.change(body), review_reply("REJECT", "修复"),
                              self.change(body + "fix\n"), PASS]
         with patch("src.engine.Snapshots.write_review_materials", create=True, side_effect=OSError("导出失败")):
             self.assertEqual(self.execute()["pause_reason"], "review_blocked")
@@ -2459,7 +2932,7 @@ full = {argv(final)}
 
     def _check_approval_log(self, control):
         self.prepare_regression()
-        self.fake.actions = [self.write_fix, "VERDICT: BLOCKED\nSUMMARY: 需要核验"]
+        self.fake.actions = [self.write_fix, review_reply("BLOCKED", "需要核验", coverage="NONE")]
         state = self.execute()
         self.assertEqual(state["pause_reason"], "review_blocked")
         suite = state["tasks"]["T1"]["evidence"][0]
@@ -2480,8 +2953,8 @@ full = {argv(final)}
         self.init()
         body = "row\n" * 100
         self.fake.actions = [
-            self.change(body), "COVERAGE: FULL\rVERDICT: REJECT\rSUMMARY: 修复",
-            self.change(body + "fix\n"), "COVERAGE: FULL\rVERDICT: PASS\rSUMMARY: 通过",
+            self.change(body), review_reply("REJECT", "修复").replace("\n", "\r"),
+            self.change(body + "fix\n"), review_reply("PASS", "通过").replace("\n", "\r"),
         ]
         state = self.execute()
         self.assertEqual(state["status"], "DONE")
@@ -2495,7 +2968,7 @@ full = {argv(final)}
             '[roles.review]\nrunner = "agy_cli"\nmodel = "gemini-4-neon-medium"\n', encoding="utf-8")
         self.init()
         body = "row\n" * 100
-        self.fake.actions = [self.change(body), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 需修改",
+        self.fake.actions = [self.change(body), review_reply("REJECT", "需修改"),
                              self.change(body + "fix\n"), "没有新改动"]
         with patch("src.engine.Snapshots.write_review_materials", create=True,
                    side_effect=OSError("导出失败")) as export:
@@ -2512,21 +2985,24 @@ full = {argv(final)}
     @patch("src.engine.run_test", passing_suite)
     def test_review_mixed_line_endings_cannot_hide_partial_coverage(self):
         self.init()
-        self.fake.actions = [self.change("edit"), "备注\rCOVERAGE: PARTIAL\n" + PASS]
+        self.fake.actions = [self.change("edit"), "备注\r" + review_reply(coverage="PARTIAL")]
         self.assertEqual(self.execute()["pause_reason"], "review_blocked")
 
     @patch("src.engine.run_test", passing_suite)
     def test_review_conflicting_coverage_blocks_pass_and_incremental_base(self):
         self.init()
         body = "row\n" * 100
-        conflict = "备注\rCOVERAGE: PARTIAL\nCOVERAGE: FULL\n"
-        self.fake.actions = [self.change(body), conflict + "VERDICT: REJECT\nSUMMARY: 需修改",
-                             self.change(body + "fix\n"), conflict + PASS]
-        state = self.execute()
+        conflict = '"coverage": "NONE", "coverage":'
+        self.fake.actions = [self.change(body), "备注\r" + review_reply("REJECT").replace('"coverage":', conflict),
+                             REJECT, self.change(body + "fix\n"), PASS.replace('"coverage":', conflict)]
+        first = self.execute()
+        self.assertEqual(first["pause_reason"], "verdict_parse_failed")
+        self.assertFalse(first["tasks"]["T1"].get("last_rejected_tree"))
+        state = self.execute(from_step="review")
         reviews = [e for e in state["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
-        self.assertEqual(state["pause_reason"], "review_blocked")
-        self.assertEqual([e.get("review_mode") for e in reviews], ["full", "full"])
-        self.assertEqual(reviews[-1]["verdict"], "BLOCKED")
+        self.assertEqual(state["pause_reason"], "verdict_parse_failed")
+        self.assertEqual([e["review_mode"] for e in reviews], ["full"] * 3)
+        self.assertIsNone(reviews[-1]["verdict"])
 
     def test_review_focus_follows_rejections_not_failed_tests(self):
         self.configure(test="assert open('a.txt').read() != 'bad'", budget=3)
@@ -2551,48 +3027,48 @@ full = {argv(final)}
         r2_review = prompts[1]
         check_evidence_order(self, r2_impl, r2_review)
 
-    def _check_invalid_coverage(self, kind, prefix):
+    def _check_invalid_coverage(self, reply, reason="verdict_parse_failed"):
         # 每个输入都独立走首次审查，再确认显式重审仍会生成新的阻塞裁决。
         self.init()
-        reply = prefix + PASS
         self.fake.actions = [self.change("edit"), reply]
         for attempt in (1, 2):
             if attempt == 2:
                 self.fake.actions = [reply]
             state = self.execute() if attempt == 1 else self.execute(from_step="review")
-            self.assertEqual(state["status"], "PAUSED", (kind, attempt))
-            self.assertEqual(state["pause_reason"], "review_blocked")
+            self.assertEqual(state["status"], "PAUSED", (reply, attempt))
+            self.assertEqual(state["pause_reason"], reason)
             reviews = [e for e in state["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
             self.assertEqual(len(reviews), attempt)
             self.assertEqual([call[0] for call in self.calls], ["IMPLEMENT"] + ["REVIEW"] * attempt)
             self.assertEqual(reviews[-1]["review_mode"], "full")
-            self.assertEqual(reviews[-1]["raw_verdict"], "PASS")
-            self.assertEqual(reviews[-1]["verdict"], "BLOCKED")
-            self.assertEqual(reviews[-1]["coverage"], kind.upper())
+            self.assertNotIn("coverage", reviews[-1])
+            if reason == "review_blocked":
+                self.assertEqual(reviews[-1]["raw_verdict"], "PASS")
+                self.assertEqual(reviews[-1]["verdict"], "BLOCKED")
+            else:
+                self.assertIsNone(reviews[-1]["verdict"])
 
     def test_incomplete_coverage_blocks_pass(self):
-        self._check_invalid_coverage("incomplete", "COVERAGE: PARTIAL\n")
+        self._check_invalid_coverage(review_reply(coverage="PARTIAL"), "review_blocked")
 
     def test_misplaced_coverage_blocks_pass(self):
-        self._check_invalid_coverage("misplaced", "COVERAGE: FULL\n中间多了一行\n")
+        self._check_invalid_coverage('"coverage": "FULL"\n' + PASS.replace('"coverage": "FULL", ', ''))
 
     def test_duplicate_coverage_blocks_pass(self):
-        self._check_invalid_coverage("duplicate", "COVERAGE: FULL\nCOVERAGE: FULL\n")
+        self._check_invalid_coverage(PASS.replace('"coverage":', '"coverage": "FULL", "coverage":'))
 
     def test_conflicting_coverage_blocks_pass(self):
-        self._check_invalid_coverage("conflict", "COVERAGE: PARTIAL\nCOVERAGE: FULL\n")
+        self._check_invalid_coverage(PASS.replace('"coverage":', '"coverage": "NONE", "coverage":'))
 
     def test_bom_incomplete_coverage_blocks_pass(self):
-        self._check_invalid_coverage("incomplete", "\ufeffCOVERAGE: PARTIAL\n")
+        self._check_invalid_coverage("\ufeff" + review_reply(coverage="PARTIAL"), "review_blocked")
 
     def test_bom_conflicting_coverage_blocks_pass(self):
-        self._check_invalid_coverage("conflict", "\ufeffCOVERAGE: PARTIAL\nCOVERAGE: FULL\n")
+        self._check_invalid_coverage("\ufeff" + PASS.replace('"coverage":', '"coverage": "NONE", "coverage":'))
 
     @patch("src.engine.run_test", passing_suite)
-    def test_inline_pass_without_coverage_is_compatible(self):
-        self.init()
-        self.fake.actions = [self.change("edit"), PASS]
-        self.assertEqual(self.execute()["status"], "DONE")
+    def test_inline_pass_without_coverage_is_rejected(self):
+        self._check_invalid_coverage(PASS.replace('"coverage": "FULL", ', ''))
 
     @patch("src.engine.run_test", passing_suite)
     def test_uncovered_reject_keeps_next_review_full(self):
@@ -2616,7 +3092,7 @@ full = {argv(final)}
         self.configure(budget=3)
         self.init()
         self.fake.actions = [
-            self.change(body), "遗留项A\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 需修复",
+            self.change(body), "遗留项A\n" + review_reply("REJECT", "需修复"),
             self.change(body.replace("line_01", "line_01_fix")), reply,
         ]
         state = self.execute()
@@ -2626,7 +3102,7 @@ full = {argv(final)}
 
     @patch("src.engine.run_test", passing_suite)
     def test_incremental_pass_requires_coverage(self):
-        state, review = self._incremental_verdict(PASS)
+        state, review = self._incremental_verdict(review_reply(coverage="NONE"))
         self.assertEqual(state["status"], "PAUSED")
         self.assertEqual(state["pause_reason"], "review_blocked")
         self.assertEqual(review["raw_verdict"], "PASS")
@@ -2634,7 +3110,7 @@ full = {argv(final)}
 
     @patch("src.engine.run_test", passing_suite)
     def test_incremental_pass_with_full_coverage(self):
-        state, review = self._incremental_verdict("COVERAGE: FULL\n" + PASS)
+        state, review = self._incremental_verdict(PASS)
         self.assertEqual(state["status"], "DONE")
         self.assertEqual(review["coverage"], "FULL")
         self.assertEqual(review["verdict"], "PASS")
@@ -2669,11 +3145,11 @@ full = {argv(final)}
 
         self.fake.actions = [
             r1_impl,
-            "第一轮阻塞项：修复 body_05 并恢复 b.txt\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: R1驳回",
+            "第一轮阻塞项：修复 body_05 并恢复 b.txt\n" + review_reply("REJECT", "R1驳回"),
             r2_impl,
-            "第二轮阻塞项：修复 body_10\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: R2驳回",
+            "第二轮阻塞项：修复 body_10\n" + review_reply("REJECT", "R2驳回"),
             r3_impl,
-            "全部核实\nCOVERAGE: FULL\nVERDICT: PASS\nSUMMARY: R3通过",
+            "全部核实\n" + review_reply("PASS", "R3通过"),
         ]
         s = self.execute(profile="codex")
         self.assertEqual(s["status"], "DONE")
@@ -2705,8 +3181,8 @@ full = {argv(final)}
         self.assertNotIn("body_05_fixed\n", r3_prompt.split("当前差异", 1)[1])
 
     review_rows = "\n".join(f"item_{i:02d}_value" for i in range(45)) + "\n"
-    covered_reject = "阻塞项\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 驳回"
-    covered_pass = "COVERAGE: FULL\nVERDICT: PASS\nSUMMARY: 通过"
+    covered_reject = "阻塞项\n" + review_reply("REJECT", "驳回")
+    covered_pass = review_reply("PASS", "通过")
 
     @patch("src.engine.run_test", passing_suite)
     def test_full_review_after_rollback(self):
@@ -2744,7 +3220,7 @@ full = {argv(final)}
             self.change(self.review_rows),
             self.covered_reject,
             self.change(self.review_rows.replace("item_02", "item_02_fix")),
-            "VERDICT: BLOCKED\nSUMMARY: 先暂停",
+            review_reply("BLOCKED", "先暂停", coverage="NONE"),
         ]
         s_blk = self.execute()
         self.assertEqual(s_blk["pause_reason"], "review_blocked")
@@ -2774,7 +3250,7 @@ full = {argv(final)}
         self.assertEqual(revs_size[-1].get("review_mode"), "full")
 
     def test_incremental_review_retains_base_during_control_retry(self):
-        # 同树补证（EVIDENCE: REGRESSION）保留增量且仍绑定原基准驳回，不借用后来 BLOCKED 的 last_review
+        # 同树补证（evidence 为 REGRESSION）保留增量且仍绑定原基准驳回，不借用后来 BLOCKED 的 last_review
         test_code = (
             "import unittest\n"
             "class T(unittest.TestCase):\n"
@@ -2802,7 +3278,7 @@ full = {argv(final)}
 
         self.fake.actions = [
             r1_add,
-            "基准驳回唯一标识_R1\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 需修复",
+            "基准驳回唯一标识_R1\n" + review_reply("REJECT", "需修复"),
             r2_fix,
             "不要借用这条BLOCKED回执\n" + REQUEST_CONTROL,
             self.covered_pass,
@@ -2825,12 +3301,39 @@ full = {argv(final)}
         self.assertEqual(self.execute()["pause_reason"], "max_revisions")
 
     @patch("src.engine.run_test", passing_suite)
+    def test_json_receipt_decision_survives_missing_rejection(self):
+        self._pause_at_covered_rejection()
+        task = json.loads(self.state_path.read_bytes())["tasks"]["T1"]
+        receipt = self.folder / task["last_review"]
+        original = receipt.read_bytes()
+
+        def ask():
+            receipt.unlink()
+            return impl_reply("NEED_DECISION", "如何处理边界？")
+
+        self.fake.actions = [ask, self.change("fixed"), PASS]
+        paused = self.execute(from_step="implement")
+        self.assertEqual(paused["pause_reason"], "need_decision")
+        self.assertEqual(paused["pause_detail"], "如何处理边界？")
+        with self.assertRaises(ValueError):
+            self.execute(from_step="implement")
+        blocked = self.execute(from_step="implement", reason="沿用原规则")
+        self.assertEqual(blocked["pause_reason"], "review_blocked")
+        self.assertEqual(len(self.calls), 3)
+        receipt.write_bytes(original)
+        done = self.execute(from_step="implement")
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(self.calls[-2][-1].count("如何处理边界？"), 1)
+        self.assertEqual(self.calls[-2][-1].count("沿用原规则"), 1)
+        self.assertNotIn("沿用原规则", self.calls[-1][-1])
+
+    @patch("src.engine.run_test", passing_suite)
     def test_tampered_receipt_blocks_implement(self):
         # 已记录完整驳回的回执在磁盘上被篡改 -> 安全暂停 review_blocked，不得降级全量或通过
         self._pause_at_covered_rejection()
         rev0 = [e for e in json.loads(self.state_path.read_bytes())["tasks"]["T1"]["history"]
                 if e["step"] == "REVIEW"][0]
-        (self.folder / rev0["output"]).write_text("被篡改的回执\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 假",
+        (self.folder / rev0["output"]).write_text("被篡改的回执\n" + review_reply("REJECT", "假"),
                                                   encoding="utf-8")
         self.fake.actions = [self.change(self.receipt_rows.replace("row_01", "row_01_fix")), PASS]
         s_tamper = self.execute(from_step="implement")
@@ -2876,7 +3379,7 @@ full = {argv(final)}
         # 任务起点 tree_pre 损坏/缺失 -> 审查阶段安全暂停 review_blocked
         self.configure(budget=0)
         self.init()
-        self.fake.actions = [self.change(self.receipt_rows), "VERDICT: BLOCKED\nSUMMARY: 先停"]
+        self.fake.actions = [self.change(self.receipt_rows), review_reply("BLOCKED", "先停", coverage="NONE")]
         self.assertEqual(self.execute()["pause_reason"], "review_blocked")
         state = json.loads(self.state_path.read_bytes())
         state["tasks"]["T1"]["tree_pre"] = "0" * 40
@@ -2893,7 +3396,7 @@ full = {argv(final)}
         self.init()
         self.fake.actions = [
             self.change(self.receipt_rows),
-            "合法基准驳回_UNIQUE\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 驳回",
+            "合法基准驳回_UNIQUE\n" + review_reply("REJECT", "驳回"),
             self.change(self.receipt_rows.replace("row_02", "row_02_fix")),
             "坏格式回执_NO_VERDICT",
         ]
@@ -2901,7 +3404,7 @@ full = {argv(final)}
         self.assertEqual(s_parse["pause_reason"], "verdict_parse_failed")
         self.fake.actions = [
             self.change(self.receipt_rows.replace("row_02", "row_02_fix").replace("row_03", "row_03_fix")),
-            "COVERAGE: FULL\nVERDICT: PASS\nSUMMARY: 通过",
+            review_reply("PASS", "通过"),
         ]
         s_ok = self.execute(from_step="implement")
         self.assertEqual(s_ok["status"], "DONE")
@@ -2939,11 +3442,11 @@ full = {argv(final)}
                 if step == "IMPLEMENT":
                     action = self.outer.fake.actions.pop(0)
                     text = action() if callable(action) else action
-                    output_file.write_text(text, encoding="utf-8")
+                    output_file.write_text(text + "\n" + impl_reply(), encoding="utf-8")
                     return RunResult("OK", 0, output_file, 0.1)
                 self.step_calls += 1
                 if self.step_calls == 1:
-                    output_file.write_text("首轮驳回\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 需改",
+                    output_file.write_text("首轮驳回\n" + review_reply("REJECT", "需改"),
                                            encoding="utf-8")
                     return RunResult("OK", 0, output_file, 0.1)
                 # 增量审查：核验独立副本、独占不冲突资料目录、受范围约束累计差异、真实仓库无写入
@@ -2967,7 +3470,7 @@ full = {argv(final)}
                         # 第二次审查（首次增量）故意篡改资料目录内文件，应触发 review_mutated_workspace
                         (mdir / "cumulative_diff.patch").write_text("tampered", encoding="utf-8")
                 observed.append(info)
-                output_file.write_text("COVERAGE: FULL\nVERDICT: PASS\nSUMMARY: 声称通过", encoding="utf-8")
+                output_file.write_text(review_reply("PASS", "声称通过"), encoding="utf-8")
                 return RunResult("OK", 0, output_file, 0.1)
 
         inspector = InspectAgyRunner(self)
@@ -3015,7 +3518,7 @@ full = {argv(final)}
     def test_c2_folded_requires_coverage(self):
         self.configure(limit=40000)
         self.init(dict(self.task, allowed_files=["big.json"]))
-        self.fake.actions = [self.change(json.dumps(["x" * 100] * 420), "big.json"), PASS]
+        self.fake.actions = [self.change(json.dumps(["x" * 100] * 420), "big.json"), review_reply(coverage="NONE")]
         s = self.execute()
         self.assertEqual(s["pause_reason"], "review_blocked")
         self.assertEqual(s["status"], "PAUSED")
@@ -3026,13 +3529,13 @@ full = {argv(final)}
         self.assertEqual([f["path"] for f in review["folded_files"]], ["big.json"])
         self.assertEqual(review["raw_verdict"], "PASS")
         self.assertEqual(review["verdict"], "BLOCKED")
-        self.assertIn("COVERAGE: FULL", s["pause_detail"])
+        self.assertIn("FULL", s["pause_detail"])
 
     @patch("src.engine.run_test", passing_suite)
     def test_c2_receipt_before_implement(self):
         self.configure(budget=0)
         self.init()
-        self.fake.actions = [self.change("one"), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 修复"]
+        self.fake.actions = [self.change("one"), review_reply("REJECT", "修复")]
         task = self.execute()["tasks"]["T1"]
         (self.folder / task["last_review"]).write_bytes(b"changed")
         self.fake.actions = [self.change("two"), PASS]
@@ -3047,10 +3550,10 @@ full = {argv(final)}
             task = json.loads(self.state_path.read_bytes())["tasks"]["T1"]
             reject = next(e for e in task["history"] if e.get("verdict") == "REJECT")
             (self.folder / reject["output"]).write_bytes(b"changed")
-            return "COVERAGE: FULL\n" + PASS
+            return PASS
 
-        self.fake.actions = [self.change("one"), "COVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 修复",
-                             self.change("two"), "VERDICT: BLOCKED\nSUMMARY: 等待", tamper]
+        self.fake.actions = [self.change("one"), review_reply("REJECT", "修复"),
+                             self.change("two"), review_reply("BLOCKED", "等待", coverage="NONE"), tamper]
         self.assertEqual(self.execute()["pause_reason"], "review_blocked")
         self.assertEqual(self.execute(from_step="review")["pause_reason"], "review_blocked")
         self.assertEqual(self.execute("approve", reason="核验")["pause_reason"], "review_blocked")
@@ -3202,27 +3705,41 @@ full = {argv(final)}
 
 class ReviewRuleTests(unittest.TestCase):
 
-    def test_coverage_and_verdict(self):
-        from src.runners import coverage, verdict
+    def test_receipt_names_missing_fields(self):
+        from src.runners import parse_result
 
-        cases = INVALID_COVERAGE + (
-            ("missing", ""), ("full", "COVERAGE: FULL\n"),
-            ("incomplete", "备注\rCOVERAGE: PARTIAL\n"),
-            ("incomplete", "\ufeffCOVERAGE: PARTIAL\n"),
-            ("conflict", "\ufeffCOVERAGE: PARTIAL\nCOVERAGE: FULL\n"),
+        cases = (
+            ("IMPLEMENT", result_block(summary="已实施"), "action"),
+            ("IMPLEMENT", result_block(action="DONE"), "summary"),
+            ("REVIEW", PASS.replace('"coverage": "FULL", ', ''), "coverage"),
+            ("REVIEW", result_block(verdict="PASS", escalate="NONE"), "coverage、evidence、summary"),
         )
-        for kind, prefix in cases:
-            for decision in ("PASS", "REJECT"):
-                with self.subTest(prefix=prefix, decision=decision):
-                    reply = prefix + f"VERDICT: {decision}\nSUMMARY: 已核实"
-                    self.assertEqual(verdict(reply), (decision, "已核实"))
-                    self.assertEqual(coverage(reply), kind)
+        for step, reply, missing in cases:
+            with self.subTest(step=step, missing=missing):
+                with self.assertRaisesRegex(ValueError, f"缺少字段 {missing}$"):
+                    parse_result(reply.encode(), step)
+        with self.assertRaisesRegex(ValueError, "summary 必须是非空字符串"):
+            parse_result(review_reply(summary="  ").encode(), "REVIEW")
+
+    def test_coverage_and_verdict(self):
+        from src.runners import parse_result
+
+        for decision in ("PASS", "REJECT", "BLOCKED"):
+            for coverage in ("FULL", "NONE", "PARTIAL", None, 1):
+                with self.subTest(decision=decision, coverage=coverage):
+                    raw = review_reply(decision, coverage=coverage).encode()
+                    if (coverage == "FULL" and decision != "BLOCKED"
+                            or coverage == "NONE" and decision != "PASS"):
+                        self.assertEqual(parse_result(raw, "REVIEW")["verdict"], decision)
+                    else:
+                        with self.assertRaises(ValueError):
+                            parse_result(raw, "REVIEW")
 
     def test_review_prompt_template_specifies_severity_and_protocol(self):
         real_template = (ENGINE_ROOT / "prompts/review.md").read_text(encoding="utf-8")
         for token in ("P0", "P1", "P2/P3", "BLOCKED", "删除或削弱有效测试必须驳回",
-                      "EVIDENCE: REGRESSION", "VERDICT: PASS", "VERDICT: REJECT",
-                      "VERDICT: BLOCKED", "SUMMARY:"):
+                      "REGRESSION", "DESIGN_RISK", "PASS", "REJECT", "FULL",
+                      "<WB_RESULT>", '"summary"', "</WB_RESULT>"):
             self.assertIn(token, real_template)
 
 
@@ -3243,12 +3760,17 @@ class ContextTests(unittest.TestCase):
         self.state = dict(global_constraints=["避免改接口"], task_order=["T1"], tasks={"T1": task})
 
     def test_prompt_puts_evidence_before_patch(self):
+        import hashlib
         from src import context
 
         (self.folder / "passed.log").write_bytes(b"OK\n")
-        (self.folder / "review.md").write_text(REJECT, encoding="utf-8")
+        receipt = self.folder / "T1/01_review.md"
+        receipt.parent.mkdir()
+        receipt.write_bytes(REJECT.encode())
+        rejection = dict(step="REVIEW", seq=1, verdict="REJECT", coverage="NONE",
+                         output="T1/01_review.md", output_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
         self.state["tasks"]["T1"].update(
-            tested_tree="a" * 40, last_review="review.md",
+            tested_tree="a" * 40, history=[rejection],
             evidence=[{"argv": ["python"], "code": 0, "log": "passed.log"}],
         )
 
@@ -3304,27 +3826,21 @@ class ContextTests(unittest.TestCase):
                 self.assertTrue(failure.encode("utf-8") in excerpt)
                 self.assertEqual(excerpt, raw[-20480:])
 
-    def test_review_context_missing_last_output_requires_opt_in(self):
+    def test_context_ignores_unverified_last_review(self):
         from src import context
-        state = self.state
-        state["tasks"]["T1"]["last_review"] = "missing-review.md"
-        args = (self.engine, self.folder, "review", "prompts/review.md",
-                state, self.task, {"unit": ["python"]}, b"", b"", "")
-        for folded in ("", "folded sentinel"):
-            with self.subTest(folded=folded):
-                with self.assertRaises(FileNotFoundError):
-                    context.build(*args, folded=folded)
-                prompt, _ = context.build(*args, folded=folded, allow_missing_review=True)
-                if folded:
-                    self.assertIn(folded, prompt)
-        path = self.folder / "missing-review.md"
-        path.mkdir()
-        with self.assertRaises(OSError):
-            context.build(*args, allow_missing_review=True)
-        path.rmdir()
-        path.write_text("review sentinel", encoding="utf-8")
-        prompt, _ = context.build(*args, allow_missing_review=True)
-        self.assertIn("review sentinel", prompt)
+
+        (self.folder / "review.md").write_text("未经核验的原文", encoding="utf-8")
+        (self.folder / "directory").mkdir()
+        for role, folded in (("implement", ""), ("review", ""), ("review", "折叠材料")):
+            for output in ("review.md", "missing-review.md", "directory"):
+                with self.subTest(role=role, folded=folded, output=output):
+                    self.state["tasks"]["T1"]["last_review"] = output
+                    prompt, _ = context.build(self.engine, self.folder, role, f"prompts/{role}.md",
+                                              self.state, self.task, {}, b"", b"", "", folded=folded)
+                    self.assertNotIn("未经核验的原文", prompt)
+                    self.assertNotIn("上次独立审查", prompt)
+                    if folded:
+                        self.assertIn(folded, prompt)
 
     def test_failure_log_contiguous_boundaries_utf8_and_final_logs(self):
         from src import context as ctx

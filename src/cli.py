@@ -61,7 +61,8 @@ def commands(s):
             else:
                 result.append(base + " --from review")
         else:
-            result.append(base + " --from " + choice)
+            suffix = ' --reason "<人工决定>"' if why == R.NEED_DECISION else ""
+            result.append(base + " --from " + choice + suffix)
     if why not in (R.HEAD, R.INDEX, R.LARGE):
         result.extend([f"wb rollback {rid}", f"wb rollback {rid} --to-start",
                        f'wb abort {rid} --reason "<原因>" --rollback'])
@@ -163,7 +164,7 @@ def _evidence_rows(s, t, run_dir, interactive):
         if event.get("output"):
             parts.append(_abs_path(run_dir, event["output"]))
         rows.append(("审查", "  ".join(parts)))
-        if event.get("summary") and event["summary"] != s.get("pause_detail"):
+        if event.get("summary") and event["summary"] != s.get("pause_detail") and not event.get("design_risk"):
             rows.append(("摘要", event["summary"]))
     elif event["step"] == "IMPLEMENT":
         res = event.get("result") or "IMPLEMENT"

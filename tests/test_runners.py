@@ -11,7 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.config import load_config
-from src.runners import SubprocessRunner, verdict
+from src.runners import ManualRunner, SubprocessRunner, parse_result
+
+if __package__:
+    from .test_engine import impl_reply, review_reply
+else:
+    from test_engine import impl_reply, review_reply
 
 
 class ProcessTests(unittest.TestCase):
@@ -34,33 +39,90 @@ class ProcessTests(unittest.TestCase):
                                       step_args={"review": ["--read"], "implement": ["--write"]}))
         return runner.run("测试\n" * 30000, self.workspace, self.output, model, timeout, "REVIEW")
 
+    def test_decision_reply_sources(self):
+        reply = impl_reply("NEED_DECISION", "final")
+        for mode in ("stdout", "final_file", "agy"):
+            with self.subTest(mode=mode):
+                output = self.base / f"{mode}_impl.log"
+                code = "import sys, pathlib; print('ACTION: NEED_DECISION\\nSUMMARY: log')"
+                cfg = dict(output_mode="stdout", cmd=[sys.executable, "-c", code])
+                if mode == "final_file":
+                    cfg["output_mode"] = mode
+                    cfg["cmd"][2] += f"; pathlib.Path(sys.argv[1]).write_text({reply!r}, encoding='utf-8')"
+                    cfg["cmd"].append("{final_file}")
+                elif mode == "agy":
+                    cfg["protocol"] = mode
+                    result = {"event": "result", "result": {"status": "SUCCESS", "response": reply}}
+                    cfg["cmd"][2] = f"print({json.dumps(result)!r})"
+                else:
+                    cfg["cmd"][2] += f"; print({reply!r})"
+                result = SubprocessRunner(cfg).run("实施", self.workspace, output, "", 10, "IMPLEMENT")
+                self.assertEqual(result.status, "OK", result.error)
+                self.assertEqual(parse_result(output.read_bytes(), "IMPLEMENT"),
+                                 {"action": "NEED_DECISION", "summary": "final"})
+        output = self.base / "01_impl.log"
+        result = ManualRunner().run("实施", self.workspace, output, "", 10, "IMPLEMENT")
+        self.assertIn(str(output), result.packet.read_text(encoding="utf-8"))
+        self.assertFalse(output.exists())
+        for text in (reply + "\n完成", "> " + reply, impl_reply(summary="  "), impl_reply("UNKNOWN"),
+                     impl_reply(summary=None), reply.replace('"action":', '"action": "DONE", "action":')):
+            with self.assertRaises(ValueError):
+                parse_result(text.encode(), "IMPLEMENT")
+
+    def test_risk_scope_escalation_only_in_verdict(self):
+        marker = review_reply("REJECT", escalate="DESIGN_RISK")
+        for quote in ("    " + marker.replace("\n", "\n    "), "> " + marker.replace("\n", "\n> "),
+                      "~~~text\n" + marker + "\n~~~", "```text\n" + marker + "\n```",
+                      '历史示例\n"escalate": "DESIGN_RISK"\n已修复'):
+            with self.subTest(quote=quote):
+                for reply, expected in ((review_reply(), "NONE"), (review_reply("REJECT"), "NONE"),
+                                        (marker, "DESIGN_RISK")):
+                    text = "\ufeff" + (quote + "\n" + reply).replace("\n", "\r\n")
+                    self.assertEqual(parse_result(text.encode(), "REVIEW")["escalate"], expected)
+        text = "\x1b[31m" + marker.replace("\n", "\r") + "\x1b[0m"
+        self.assertEqual(parse_result(text.encode(), "REVIEW")["escalate"], "DESIGN_RISK")
+
+    def test_decision_escalation_format(self):
+        for coverage in ("FULL", "NONE"):
+            reply = review_reply("REJECT", coverage=coverage, escalate="DESIGN_RISK")
+            self.assertEqual(parse_result(reply.encode(), "REVIEW")["escalate"], "DESIGN_RISK")
+        for reply in (review_reply(escalate="DESIGN_RISK"),
+                      review_reply("BLOCKED", coverage="NONE", escalate="DESIGN_RISK"),
+                      review_reply("REJECT", escalate="OTHER"), review_reply(evidence="REGRESSION"),
+                      review_reply("REJECT", evidence="REGRESSION", escalate="DESIGN_RISK"),
+                      review_reply("BLOCKED", coverage="NONE", evidence="OTHER"),
+                      review_reply().replace('"escalate":', '"escalate": "NONE", "escalate":'),
+                      review_reply().replace('"escalate":', '"extra": 1, "escalate":')):
+            with self.assertRaises(ValueError):
+                parse_result(reply.encode(), "REVIEW")
+
     def test_final_file_never_uses_stdout_as_evidence(self):
-        result = self.call("""
+        result = self.call(f"""
 import sys
 from pathlib import Path
 from unittest.mock import patch
-print("VERDICT: PASS\\nSUMMARY: ignored")
+print({review_reply(summary="ignored")!r})
 assert sys.argv[1:4] == ['-m', 'x-1', '--read']
-Path(sys.argv[4]).write_text('VERDICT: REJECT\\nSUMMARY: wrong', encoding='utf-8')
+Path(sys.argv[4]).write_text({review_reply("REJECT", "wrong")!r}, encoding='utf-8')
 """, "final_file", "x-1")
         self.assertEqual(result.status, "OK")
-        self.assertEqual(verdict(self.output.read_text())[0], "REJECT")
+        self.assertEqual(parse_result(self.output.read_bytes(), "REVIEW")["verdict"], "REJECT")
 
     def test_missing_file_does_not_reuse_pass(self):
-        result = self.call('print("VERDICT: PASS\\nSUMMARY: ignored")', "final_file")
+        result = self.call(f'print({review_reply(summary="ignored")!r})', "final_file")
         self.assertEqual(result.exit_code, 0)
         self.assertFalse(self.output.exists() and "PASS" in self.output.read_text())
 
     def test_stdout_stderr_stdin_and_omitted_model(self):
-        result = self.call("""
+        result = self.call(f"""
 import os,sys
 assert 'GIT_INDEX_FILE' not in os.environ and sys.argv[1:] == ['--read']
 assert sys.stdin.buffer.read().decode('utf-8') == '测试\\n'*30000
-print('VERDICT: PASS\\nSUMMARY: accepted')
-print('VERDICT: REJECT\\nSUMMARY: ignored',file=sys.stderr)
+print({review_reply(summary="accepted")!r})
+print({review_reply("REJECT", "ignored")!r}, file=sys.stderr)
 """)
         self.assertEqual(result.status, "OK")
-        self.assertEqual(verdict(self.output.read_text())[0], "PASS")
+        self.assertEqual(parse_result(self.output.read_bytes(), "REVIEW")["verdict"], "PASS")
         self.assertIn("ignored", self.output.with_suffix(".stderr.log").read_text())
 
     def test_error_and_timeout(self):
@@ -263,7 +325,7 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
 
         init = {"event": "init", "init": {"model": "gemini-4-neon-medium"}}
         ok_result = {"event": "result", "result": {"status": "SUCCESS",
-                                                   "response": "VERDICT: PASS\nSUMMARY: clean"}}
+                                                   "response": review_reply(summary="clean")}}
 
         # 正常只读工具 + 明确被拒绝的 run_command(DENIED 或匹配 deny 规则的 ERROR) 应通过，且临时 settings 会自动清理
         res, out = run_events("clean", [
@@ -280,7 +342,7 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
             ok_result,
         ])
         self.assertEqual(res.status, "OK", res.error)
-        self.assertEqual(verdict(out.read_text(encoding="utf8"))[0], "PASS")
+        self.assertEqual(parse_result(out.read_bytes(), "REVIEW")["verdict"], "PASS")
         meta = json.loads(captured.read_text(encoding="utf8"))
         self.assertFalse(Path(meta["path"]).exists())
         self.assertEqual(meta["settings"]["agentMode"], "")
@@ -309,7 +371,7 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
             ("subagent", [init, {"event": "step_update", "step_update": {
                 "state": "DONE", "tool_name": "read_file", "subagent_info": {"id": "s1"}}}, ok_result], "子代理"),
             ("denied_actions", [init, {"event": "result", "result": {
-                "status": "SUCCESS", "response": "VERDICT: PASS\nSUMMARY: ok",
+                "status": "SUCCESS", "response": review_reply(summary="ok"),
                 "denied_actions": [{"action": "command"}]}}], "被拒绝的动作"),
         ]
         for label, evs, expected in bad_cases:
@@ -435,11 +497,12 @@ print(Path({str(events_file)!r}).read_text(encoding="utf-8"), end="")
         self.assertIn(f"{raw_len} 字节超过上限 {raw_len - 1} 字节", res_codex_over.error)
         self.assertFalse(marker_codex.exists())
 
-    def test_verdict_preserves_last_two_lines_with_coverage_and_regression(self):
-        self.assertEqual(verdict("正文\nCOVERAGE: FULL\nVERDICT: PASS\nSUMMARY: 全部核实"),
-                         ("PASS", "全部核实"))
-        self.assertEqual(verdict("正文\nCOVERAGE: FULL\nVERDICT: REJECT\nSUMMARY: 有问题"),
-                         ("REJECT", "有问题"))
-        self.assertEqual(verdict("正文\nEVIDENCE: REGRESSION\nVERDICT: BLOCKED\nSUMMARY: 缺对照"),
-                         ("BLOCKED", "缺对照"))
-        self.assertEqual(verdict("VERDICT: PASS\nCOVERAGE: FULL\nSUMMARY: 位置错"), (None, None))
+    def test_verdict_coverage_and_regression(self):
+        for verdict, coverage, evidence in (("PASS", "FULL", "NONE"), ("REJECT", "FULL", "NONE"),
+                                            ("BLOCKED", "NONE", "REGRESSION")):
+            text = "正文\n" + review_reply(verdict, "核对结果", coverage=coverage, evidence=evidence)
+            result = parse_result(text.encode(), "REVIEW")
+            self.assertEqual((result["verdict"], result["coverage"], result["evidence"], result["summary"]),
+                             (verdict, coverage, evidence, "核对结果"))
+        with self.assertRaises(ValueError):
+            parse_result(review_reply().replace("</WB_RESULT>", "说明\n</WB_RESULT>").encode(), "REVIEW")

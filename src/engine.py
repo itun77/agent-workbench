@@ -19,7 +19,7 @@ from .lock import RepoLock, allocate_run, file_lock, request_lock
 from .models import Baseline, Blocked, Reason as R
 from .request_store import (RequestConflict, RequestUnavailable, _FrozenInput,
                             load_request_binding, publish_request_binding, validate_request_id)
-from .runners import coverage, encode_prompt, prompt_limit, route, stop_tree, verdict
+from .runners import (InvalidVerdict, encode_prompt, parse_result, prompt_limit, route, stop_tree)
 
 
 TERMINAL = {"DONE", "ABORTED"}
@@ -27,6 +27,7 @@ TERMINAL = {"DONE", "ABORTED"}
 TRANSITIONS = {
     R.RUNNER_FAILED: ("resume", "switch"), R.QUOTA: ("resume", "switch"),
     R.NO_CHANGES: ("implement", "test", "approve"),
+    R.NEED_DECISION: ("implement",),
     R.SCOPE: ("resume", "override"), R.LARGE: ("resume",),
     R.HEAD: ("resume",), R.INDEX: ("resume",),
     R.MAX_REVISIONS: ("implement", "approve"),
@@ -37,6 +38,14 @@ TRANSITIONS = {
     R.ROLLED_BACK: ("resume",), R.FINAL_FAILED: ("resume", "implement"),
     R.INTERRUPTED: ("confirm",),
 }
+
+
+def size_level(size):
+    if size >= 200_000:
+        return "high"
+    if size >= 150_000:
+        return "warning"
+    return "notice" if size >= 100_000 else "normal"
 
 
 def now():
@@ -438,7 +447,7 @@ class Engine:
             raise ValueError("当前状态不允许从指定步骤启动")
         if override and (why != R.SCOPE or start or switching):
             raise ValueError("只能对当前越界清单单独授权")
-        if override or why == R.INTERRUPTED:
+        if override or why == R.INTERRUPTED or (why == R.NEED_DECISION and start):
             if not (reason or "").strip():
                 raise ValueError("必须明确说明理由")
         elif reason is not None:
@@ -446,6 +455,11 @@ class Engine:
         if switching and not start and ("switch" not in allowed or (waiting and runner is None)):
             raise ValueError("当前状态不能切换执行器")
         if not start and not override and why != R.INTERRUPTED and "resume" not in allowed:
+            return False
+        # 回滚前的 Git 检查可能暂时覆盖暂停原因，恢复后仍须处理原请求。
+        if why != R.NEED_DECISION and self.step != "FINAL" and self.task.get("pending_decision"):
+            self._tree()
+            self._pause(R.NEED_DECISION, self.task["pending_decision"]["request"])
             return False
         self._enter()
         desired = start.upper() if start else self.step
@@ -465,7 +479,7 @@ class Engine:
             output = checked_path(self.folder, pending["output"])
             if not switching and self.step == "REVIEW" and not output.is_file():
                 return False
-            s["post"] = dict(output=pending["output"], switch=switching, error=None)
+            s["post"] = dict(output=pending["output"], switch=switching, error=None, manual=True)
             s["manual_pending"] = None
             # 等待期间可能追加同一序号的 GATE 事件。
             event = next(e for e in reversed(self.task["history"])
@@ -486,7 +500,17 @@ class Engine:
                 self._repair(tree, bool(start))
                 return True
         elif start:
-            if why == R.MAX_REVISIONS:
+            if why == R.NEED_DECISION:
+                t = self.task
+                pending = t.pop("pending_decision")
+                self._event("DECISION", R.OVERRIDE, override_reason=reason.strip(), **pending)
+                if pending.get("size_bytes") is not None:
+                    t["confirmed_size_bytes"] = pending["size_bytes"]
+                if self.step != "IMPLEMENT":
+                    if self._at_revision_limit():
+                        t["extra_rounds"] += 1
+                    t["round"] += 1
+            elif why == R.MAX_REVISIONS:
                 self.task["round"] += 1
                 self.task["extra_rounds"] += 1
             if start == "review" and self.task.get("tested_tree"):
@@ -536,10 +560,36 @@ class Engine:
         self._enter()
         self.save()
 
+    def _need_decision(self, detail, *, size_bytes=None):
+        self.task["pending_decision"] = dict(request=detail, size_bytes=size_bytes)
+        return self._pause(R.NEED_DECISION, detail)
+
+    def _measure_size(self, tree):
+        sizes = self.snap.patch_sizes(self.task["tree_pre"], tree, self.cfg["generated_files"])
+        sizes["size_level"] = size_level(sizes["cumulative_diff_bytes"])
+        return sizes
+
+    def _at_revision_limit(self):
+        t = self.task
+        return t["round"] >= 1 + self.cfg["max_revisions"] + t["extra_rounds"]
+
     def _retry(self, event, failure):
         t = self.task
         event["failure_class"] = failure
-        if t["round"] >= 1 + self.cfg["max_revisions"] + t["extra_rounds"]:
+        if "size_level" not in event:  # 兼容升级前已发出的审查
+            event.update(self._measure_size(event["tree"]))
+        reasons = []
+        if event.get("design_risk"):
+            reasons.append("设计风险：" + event["summary"])
+        size = event["cumulative_diff_bytes"]
+        confirmed = t.get("confirmed_size_bytes")
+        ask_size = event["size_level"] == "high" and (confirmed is None or size >= confirmed + 100_000)
+        if ask_size:
+            reasons.append(f"累计差异 {size:,} 字节，需人工决定是否继续返工")
+        if reasons:
+            # 单独处理设计风险时，不能顺带更新已确认的规模。
+            return self._need_decision("。".join(reasons), size_bytes=size if ask_size else None)
+        if self._at_revision_limit():
             return self._pause(R.MAX_REVISIONS, str(failure))
         t["round"] += 1
         self._run("IMPLEMENT")
@@ -556,16 +606,6 @@ class Engine:
 
     def _dispatch(self, *, verify_tree=None):
         s, t = self.s, self.task
-        # 上次审查输出对应当前周期解析失败事件时允许该临时回执缺失；
-        # 增量审查基准回执仍由 review_prep.review_base() 单独严格校验。
-        allow_missing_review = False
-        if t.get("last_review"):
-            for ev in reversed(t["history"]):
-                if ev["step"] == "ROLLBACK":
-                    break
-                if ev["step"] == "REVIEW" and ev.get("output") == t["last_review"]:
-                    allow_missing_review = ev.get("failure_class") == R.PARSE_FAILED
-                    break
         tree = self._tree()
         review = verify_tree is not None or self.step == "REVIEW"
         if verify_tree is not None and tree != verify_tree:
@@ -630,24 +670,23 @@ class Engine:
             if review and len(body) > self.cfg["diff_max_bytes"]:
                 body, stats, folded_text, folded_meta, prompt, digest, manifest_bytes = review_prep.fold_review(
                     self, diff_before, tree, cfg["prompt"], rules, name, backend, limit, body, stats, workdir,
-                    incremental=incremental, allow_missing_review=allow_missing_review)
+                    incremental=incremental)
             else:
                 prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
                                                self.specs[self.key], self._commands(), body, stats,
-                                               rules, incremental=incremental, allow_missing_review=allow_missing_review)
+                                               rules, incremental=incremental)
                 size = len(encode_prompt(prompt, backend))
                 if limit is not None and size > limit:
                     if review:
                         body, stats, folded_text, folded_meta, prompt, digest, manifest_bytes = review_prep.fold_review(
                             self, diff_before, tree, cfg["prompt"], rules, name, backend, limit, body, stats, workdir,
-                            size, incremental=incremental, allow_missing_review=allow_missing_review)
+                            size, incremental=incremental)
                     else:
                         if not degraded:
                             body = self.repo.git("diff", "--stat", t["tree_pre"], tree)
                             stats = b""
                             prompt, digest = context.build(self.root, self.folder, role, cfg["prompt"], s,
-                                                           self.specs[self.key], self._commands(), body, stats, rules,
-                                                           allow_missing_review=allow_missing_review)
+                                                           self.specs[self.key], self._commands(), body, stats, rules)
                             size = len(encode_prompt(prompt, backend))
                         if size > limit:
                             raise Blocked(R.DIFF_LARGE,
@@ -671,6 +710,7 @@ class Engine:
             if folded_meta:
                 extra_event["folded_files"] = folded_meta
             if review:
+                extra_event.update(t.get("tested_size") or self._measure_size(tree))
                 extra_event.update(delivery_mode="on_demand" if manifest_bytes else "folded" if folded_meta else "inline",
                                    prompt_bytes=len(encode_prompt(prompt, backend)),
                                    diff_bytes=manifest_bytes or len(review_patch))
@@ -746,23 +786,49 @@ class Engine:
         tree = self._tree()
         if self.step == "REVIEW":
             self._check_review(tree)
-        if post["switch"]:
-            self._scope(tree)
-            s["post"] = None
-            self.save()
-            return
         path = checked_path(self.folder, post["output"])
-        if event["result"] != "OK" or event.get("exit_code") not in (None, 0):
-            text = (post["error"] or "") + (context.tail(path) if path.exists() else "")
-            patterns = self.config["runners"][event["runner"]].get("quota_patterns", [])
+        failed = not post["switch"] and (event["result"] != "OK" or event.get("exit_code") not in (None, 0))
+        request = protocol_error = None
+        summary = "未检测到人工修改"
+        if self.step == "IMPLEMENT" and not failed:
+            # 人工正常交接可以不交回执，已提交的请求在切换执行器前也必须核实。
+            self._scope(tree)
+            if not (post.get("manual") and not path.exists()):
+                try:
+                    if not path.is_file():
+                        raise ValueError("缺少实施回执文件")
+                    result = parse_result(path.read_bytes(), "IMPLEMENT")
+                    summary = result["summary"]
+                    if result["action"] == "NEED_DECISION":
+                        request = summary
+                except ValueError as exc:
+                    protocol_error = f"实施回执无效：{exc}"
+        if failed or protocol_error:
+            text = protocol_error or (post["error"] or "") + (context.tail(path) if path.is_file() else "")
+            patterns = self.config["runners"][event["runner"]].get("quota_patterns", []) if failed else []
             why = R.QUOTA if any(x.lower() in text.lower() for x in patterns) else R.RUNNER_FAILED
-            event["failure_class"] = why
+            event.update(result="FAILED", failure_class=why)
             t["interruption"] = text[-500:]
             s["post"] = None
             self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                        model=event["requested_model"], status=f"FAIL ({why})",
                        duration_sec=event["duration_sec"])
             return self._pause(why, text[-500:])
+        # 先保存人工请求，收到决定后由 _dispatch 在重新实施前核验驳回凭证。
+        if request:
+            t.pop("interruption", None)
+            s["post"] = None
+            event.update(result="PAUSED", failure_class=R.NEED_DECISION, summary=request)
+            self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
+                       model=event["requested_model"], status="PAUSED (need_decision)",
+                       duration_sec=event["duration_sec"])
+            return self._need_decision(request)
+        if post["switch"]:
+            if self.step == "REVIEW":
+                self._scope(tree)
+            s["post"] = None
+            self.save()
+            return
         # 等待实施或审查返回期间，原驳回凭证可能失效。
         base = review_prep.review_base(self)
         if self.step == "IMPLEMENT":
@@ -772,8 +838,7 @@ class Engine:
                 self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                            model=event["requested_model"], status="NO_CHANGES",
                            duration_sec=event["duration_sec"])
-                return self._pause(R.NO_CHANGES, context.tail(path) if path.exists() else "未检测到人工修改")
-            self._scope(tree)
+                return self._pause(R.NO_CHANGES, summary)
             t.pop("interruption", None)
             s["post"] = None
             self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
@@ -805,30 +870,23 @@ class Engine:
                 review_saved = False
             else:
                 raise
-        text = raw_bytes.decode("utf-8", errors="replace")
-        decision, summary = verdict(text)
-        cov_status = coverage(text) if decision is not None else "missing"
-        review_mode = event.get("review_mode") or "full"
-        original_decision = decision
-        coverage_block_reason = None
-        if decision == "PASS":
-            if cov_status == "missing":
-                if review_mode == "incremental" or event.get("folded_files") or event.get("delivery_mode") == "on_demand":
-                    decision = "BLOCKED"
-                    coverage_block_reason = "增量、折叠或按需审查 PASS 缺少 COVERAGE: FULL 覆盖声明"
-            elif cov_status != "full":
-                decision = "BLOCKED"
-                coverage_block_reason = f"审查 PASS 的覆盖声明无效（{cov_status}）"
+        request_control = False
+        try:
+            result = parse_result(raw_bytes, "REVIEW")
+        except InvalidVerdict as exc:
+            event["raw_verdict"] = exc.verdict
+            decision, summary = "BLOCKED", str(exc)
+        except ValueError as exc:
+            decision, summary = None, str(exc)
+        else:
+            decision, summary = result["verdict"], result["summary"]
+            event["coverage"] = result["coverage"]
+            if result["escalate"] == "DESIGN_RISK":
+                event["design_risk"] = True
+            request_control = result["evidence"] == "REGRESSION"
         event.update(verdict=decision, summary=summary, review_saved=review_saved)
         if review_saved:
             event["output_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
-        if original_decision in ("PASS", "REJECT"):
-            if cov_status == "full":
-                event["coverage"] = "FULL"
-            elif cov_status != "missing":
-                event["coverage"] = cov_status.upper()
-        if coverage_block_reason:
-            event["raw_verdict"] = original_decision
         t["review_seq"] = event["seq"]
         if review_saved:
             t["last_review"] = post["output"]
@@ -852,14 +910,12 @@ class Engine:
             return self._retry(event, R.REVIEW_REJECTED)
         why = R.REVIEW_BLOCKED if decision == "BLOCKED" else R.PARSE_FAILED
         event["failure_class"] = why
-        detail = coverage_block_reason or summary or "没有有效的终止裁决"
         self._emit("step_end", step=self.step, round=t["round"], runner=event["runner"],
                    model=event["requested_model"], status=decision or "PARSE_FAILED",
                    duration_sec=event["duration_sec"],
-                   summary=detail if decision == "BLOCKED" else None)
-        if (original_decision == "BLOCKED" and self.config["runners"][event["runner"]]["type"] == "subprocess"
-                and t.get("retry_evidence_tree") != tree
-                and text.rstrip().splitlines()[-3:-2] == ["EVIDENCE: REGRESSION"]):
+                   summary=summary if decision == "BLOCKED" else None)
+        if (request_control and self.config["runners"][event["runner"]]["type"] == "subprocess"
+                and t.get("retry_evidence_tree") != tree):
             spec_paths = self.specs[self.key].get("regression_tests")
             paths = spec_paths or [
                 p for p, flag in self.snap.changes(t["tree_pre"], tree).items()
@@ -873,10 +929,12 @@ class Engine:
                         base_tree, base_kind, base_review_seq = regression.select_control_baseline(self, tree, paths)
                     except ValueError as exc:
                         self._emit("note", text=f"跳过自动补测：{exc}，已保留当前测试凭证")
-                        return self._pause(why, f"{summary or '缺少回归对照'}（{exc}）")
+                        event["summary"] = f"{summary}（{exc}）"
+                        return self._pause(why, event["summary"])
                 if not base_tree:
                     self._emit("note", text="跳过自动补测：无可对照的旧实现基准，已保留当前测试凭证")
-                    return self._pause(why, f"{summary or '缺少回归对照'}（无可对照旧实现基准，未自动补测）")
+                    event["summary"] = f"{summary}（无可对照旧实现基准，未自动补测）"
+                    return self._pause(why, event["summary"])
                 event["evidence_retry"] = paths
                 t.update(retry_evidence_tree=tree, retry_tests=paths,
                          retry_base_tree=base_tree, retry_base_kind=base_kind,
@@ -884,12 +942,17 @@ class Engine:
                 base_note = regression.baseline_label(base_kind, base_review_seq)
                 self._emit("note", text=f"自动补测：审查请求回归对照证据（基准：{base_note}）")
                 return self._run("TEST")
-        self._pause(why, detail)
+        self._pause(why, summary)
 
     _baseline_label = staticmethod(regression.baseline_label)
 
     def _find_last_rejected(self):
         return regression.find_last_rejected(self.task)
+
+    def _control_blocked(self, event, reason):
+        detail = f"回归对照未通过：{reason}"
+        event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED, summary=detail)
+        return self._pause(R.REVIEW_BLOCKED, detail)
 
     def _tests(self, final):
         target = self.s["final"] if final else self.task
@@ -903,10 +966,14 @@ class Engine:
         before = self._tree()
         if final and before != self.base_final:
             return self._final_failed(before, "回归开始前现场已偏移")
+        sizes = {}
         if not final:
             self._scope(before)
+            sizes = self._measure_size(before)
+            if sizes["size_level"] != "high":
+                target.pop("confirmed_size_bytes", None)
         prefix = self._reserve(self.step)
-        event = self._event(self.step, tests=[], tree=before)
+        event = self._event(self.step, tests=[], tree=before, **sizes)
         for suite, argv in self._commands(final).items():
             if event["tests"]:
                 current = self._tree()
@@ -994,11 +1061,9 @@ class Engine:
                 try:
                     base_tree, base_kind, base_review_seq = regression.select_control_baseline(self, before, paths)
                 except ValueError as exc:
-                    event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
-                    return self._pause(R.REVIEW_BLOCKED, f"回归对照未通过：{exc}")
+                    return self._control_blocked(event, exc)
                 if not base_tree:
-                    event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
-                    return self._pause(R.REVIEW_BLOCKED, "回归对照未通过：无可对照的旧实现基准")
+                    return self._control_blocked(event, "无可对照的旧实现基准")
                 target.update(retry_base_tree=base_tree, retry_base_kind=base_kind,
                               retry_base_review_seq=base_review_seq)
                 self.save()
@@ -1011,9 +1076,8 @@ class Engine:
                                               run_test_fn=run_test):
                     return
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                event.update(result="PAUSED", failure_class=R.REVIEW_BLOCKED)
-                return self._pause(R.REVIEW_BLOCKED, f"回归对照未通过：{exc}")
-        target.update(tested_tree=before, retesting=False, evidence=event["tests"])
+                return self._control_blocked(event, exc)
+        target.update(tested_tree=before, tested_size=sizes, retesting=False, evidence=event["tests"])
         self.snap.pin("tested", before)
         self._run("REVIEW")
 
@@ -1054,7 +1118,7 @@ class Engine:
         self.task["scope_extra"] = extra
         if not implement:
             self._event("IMPLEMENT", runner="human", tree=tree)
-            s["post"] = dict(output=f"{name}/manual", switch=False, error=None)
+            s["post"] = dict(output=f"{name}/manual", switch=False, error=None, manual=True)
         self._run("IMPLEMENT")
 
     def _rollback(self, to_start, abort, abort_reason=None):

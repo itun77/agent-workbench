@@ -30,6 +30,7 @@ class Reason(StrEnum):
     RUNNER_FAILED = "runner_failed"
     QUOTA = "quota"
     NO_CHANGES = "no_changes"
+    NEED_DECISION = "need_decision"
     SCOPE = "scope_violation"
     LARGE = "untracked_large_file"
     HEAD = "head_moved"

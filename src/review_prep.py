@@ -6,7 +6,7 @@ from pathlib import Path
 from . import context
 from .config import checked_path, matches
 from .models import Blocked, Reason as R
-from .runners import coverage, encode_prompt, verdict
+from .runners import encode_prompt
 
 
 def current_review_scope(engine):
@@ -38,7 +38,11 @@ def review_base(engine):
         if ev.get("step") == "REVIEW" and ev.get("verdict") == "REJECT":
             latest_reject = ev
             break
-    if latest_reject is None or latest_reject.get("coverage") != "FULL":
+    if latest_reject is None or latest_reject.get("coverage") not in ("FULL", "NONE"):
+        return None
+    # 两种驳回都要核验回执，只有完整覆盖的驳回可作为增量基准。
+    receipt_text = context.rejection_receipt(engine.folder, engine.key, latest_reject)
+    if latest_reject["coverage"] != "FULL":
         return None
     base_tree = latest_reject.get("tree")
     base_seq = latest_reject.get("seq")
@@ -49,22 +53,8 @@ def review_base(engine):
         raise Blocked(R.REVIEW_BLOCKED, "已记录完整驳回的历史事件、序号或快照不匹配")
     if not engine.snap.tree_exists(base_tree):
         raise Blocked(R.REVIEW_BLOCKED, f"已记录完整驳回的快照缺失或损坏：{base_tree}")
-    output_rel = latest_reject.get("output")
-    expected_sha = latest_reject.get("output_sha256")
-    if output_rel != f"{engine.key}/{base_seq:02d}_review.md" or not expected_sha:
-        raise Blocked(R.REVIEW_BLOCKED, "已记录完整驳回缺少回执路径或校验摘要")
-    try:
-        raw_receipt = checked_path(engine.folder, output_rel).read_bytes()
-    except (OSError, ValueError) as exc:
-        raise Blocked(R.REVIEW_BLOCKED, f"已记录完整驳回的回执缺失或不可读：{output_rel}") from exc
-    if hashlib.sha256(raw_receipt).hexdigest() != expected_sha:
-        raise Blocked(R.REVIEW_BLOCKED, f"已记录完整驳回的回执校验摘要不符：{output_rel}")
     if latest_reject.get("delivery_mode") == "on_demand":
         verify_review_patch(engine, latest_reject)
-    receipt_text = raw_receipt.decode("utf-8", errors="replace")
-    rec_decision, _ = verdict(receipt_text)
-    if rec_decision != "REJECT" or coverage(receipt_text) != "full":
-        raise Blocked(R.REVIEW_BLOCKED, f"已记录完整驳回的回执内容与记录不符：{output_rel}")
     # 以下属于正常不具备增量资格的情形，在任务起点与基准均完好时安全回退全量。
     if latest_reject.get("review_scope") != current_review_scope(engine):
         return None
@@ -151,7 +141,7 @@ def build_agy_incremental_materials(inc):
 
 
 def fold_review(engine, before, after, template, rules, name, backend, limit, body, stats, workdir,
-                size=None, incremental=None, allow_missing_review=False):
+                size=None, incremental=None):
     """审查超限时按单文件差异从大到小自动折叠结构化数据文件，并复验正文与提示词上限。"""
     diff_limit = engine.cfg["diff_max_bytes"]
     # 增量必须交付完整本轮差异，累计补查无法还原本轮撤销的改动。
@@ -182,8 +172,7 @@ def fold_review(engine, before, after, template, rules, name, backend, limit, bo
             continue
         prompt, digest = context.build(engine.root, engine.folder, "review", template, engine.s,
                                        engine.specs[engine.key], engine._commands(), body, stats,
-                                       rules, folded=folded_text, incremental=incremental,
-                                       allow_missing_review=allow_missing_review)
+                                       rules, folded=folded_text, incremental=incremental)
         size = len(encode_prompt(prompt, backend))
         if limit is None or size <= limit:
             return body, stats, folded_text, folded_meta, prompt, digest, None
@@ -212,12 +201,11 @@ def fold_review(engine, before, after, template, rules, name, backend, limit, bo
                           f"--no-renames --diff-filter=<status> {before} {after} -- <path>")
             manifest = "\n".join([f"按需审查：{scope}必审清单 {before} → {after}", source,
                                   "逐项读完全部行段，禁止仅凭清单通过。版本不符、资料损坏或不可用必须 BLOCKED。"
-                                  "通过必须声明 COVERAGE: FULL。", *rows]).encode("utf-8")
+                                  "PASS 必须声明 coverage 为 FULL。", *rows]).encode("utf-8")
             diff_bytes = len(context.serialize_folded_patch(manifest, stats, folded_text))
             prompt, digest = context.build(engine.root, engine.folder, "review", template, engine.s,
                                            engine.specs[engine.key], engine._commands(), manifest, stats,
-                                           rules, folded=folded_text, incremental=incremental,
-                                           allow_missing_review=allow_missing_review)
+                                           rules, folded=folded_text, incremental=incremental)
             sent = len(encode_prompt(prompt, backend))
             if diff_bytes > diff_limit or (limit is not None and sent > limit):
                 raise Blocked(R.DIFF_LARGE, f"按需清单差异 {diff_bytes}/{diff_limit} 字节，提示词 {sent}/{limit} 字节")

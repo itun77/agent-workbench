@@ -426,7 +426,7 @@ def _summarize(rows):
                 if step == "IMPLEMENT":
                     item = implementations.setdefault(_model(e), Counter())
                     item["attempts"] += 1
-                    if failure != "none":
+                    if failure not in (Reason.NONE, Reason.NEED_DECISION):
                         item["error_" + failure] += 1
                     worker = item if e.get("result") == "OK" else None
                     settled = None

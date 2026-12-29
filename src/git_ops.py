@@ -363,12 +363,26 @@ class Snapshots:
                                        before, after, "--", path))
         return b"".join(parts)
 
-    def patch(self, before, after, generated):
+    def _patch_paths(self, before, after, generated):
         core, auto = [], []
         changes = self.changes(before, after)
         for path in changes:
             group = auto if any(matches(pattern, path) for pattern in generated) else core
             group.append(path)
+        return changes, core, auto
+
+    def patch_sizes(self, before, after, generated):
+        changes, core, _ = self._patch_paths(before, after, generated)
+        total = len(self._core_patch(before, after, core, changes))
+        data_files = sum(Path(p).suffix.casefold() in AUTO_FOLD_SUFFIXES for p in core)
+        if 0 < data_files < len(core):
+            code = len(self._core_patch(before, after, core, changes, code_only=True))
+        else:
+            code = 0 if data_files else total
+        return dict(cumulative_diff_bytes=total, code_diff_bytes=code, data_diff_bytes=total - code)
+
+    def patch(self, before, after, generated):
+        changes, core, auto = self._patch_paths(before, after, generated)
         # 空 pathspec 会把 diff 扩大到整棵树；禁用外部 diff/textconv 避免钩子干扰。
         body = self._core_patch(before, after, core, changes)
         stats = (self._git("diff", "--no-ext-diff", "--no-textconv", "--stat",

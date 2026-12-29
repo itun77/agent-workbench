@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .config import check_model
-from .context import tail
 from .git_ops import child_env
+from .report import parse_strict_json_object
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*?(?:\x07|\x1b\\))")
 
@@ -91,48 +91,63 @@ def route(config, overrides, role, runner=None, model=None):
     return {"runner": name, "model": model}
 
 
-_COVERAGE_LINE_RE = re.compile(r"^[ \t]*COVERAGE:[ \t]*(.*?)[ \t]*$")
-_COVERAGE_FULL_RE = re.compile(r"COVERAGE:[ \t]*FULL[ \t]*")
+# 未闭合的示例延续到答复末尾。结束围栏须同字符且不短于开头。
+_FENCED_EXAMPLE = re.compile(
+    r"(?ms)^ {0,3}(?:(`{3,})[^`\n]*|(~{3,})(?!~)[^\n]*)\n"
+    r".*?(?:^ {0,3}(?:\1`*|\2~*)[ \t]*$|\Z)"
+)
+_RESULT_MARKER = re.compile(r"(?m)^ {0,3}(</?WB_RESULT>)[ \t]*$")
 
 
-def _review_lines(text):
-    # 原始字节用于回执摘要，解析裁决和覆盖声明时统一按三种换行边界拆分。
-    clean = ANSI.sub("", text).removeprefix("\ufeff").replace("\r\n", "\n")
-    return clean.replace("\r", "\n").rstrip().split("\n")
+class InvalidVerdict(ValueError):
+    """裁决可辨认，但字段组合不能支持该裁决。"""
+
+    def __init__(self, verdict, reason):
+        super().__init__(reason)
+        self.verdict = verdict
 
 
-def verdict(text):
-    lines = _review_lines(text)
-    if len(lines) >= 2:
-        decision = re.fullmatch(r"VERDICT:[ \t]*(PASS|REJECT|BLOCKED)[ \t]*", lines[-2])
-        summary = re.fullmatch(r"SUMMARY:[ \t]*(\S[^\r\n]*)", lines[-1])
-        if decision and summary:
-            return decision[1], summary[1]
-    return None, None
-
-
-def coverage(text):
-    """解析独立覆盖声明行 COVERAGE: FULL（须紧邻 PASS/REJECT 的 VERDICT 之前且唯一）。"""
-    lines = _review_lines(text)
-    if len(lines) < 2:
-        return "missing"
-    decision = re.fullmatch(r"VERDICT:[ \t]*(PASS|REJECT|BLOCKED)[ \t]*", lines[-2])
-    summary = re.fullmatch(r"SUMMARY:[ \t]*(\S[^\r\n]*)", lines[-1])
-    if not (decision and summary):
-        return "missing"
-    found = [(i, m.group(1)) for i, line in enumerate(lines)
-             if (m := _COVERAGE_LINE_RE.match(line))]
-    if not found:
-        return "missing"
-    if len(found) > 1:
-        values = {val for _, val in found}
-        return "conflict" if len(values) > 1 else "duplicate"
-    idx, _ = found[0]
-    if decision[1] not in ("PASS", "REJECT") or idx != len(lines) - 3:
-        return "misplaced"
-    if not _COVERAGE_FULL_RE.fullmatch(lines[idx]):
-        return "incomplete"
-    return "full"
+def parse_result(raw: bytes, step: str) -> dict:
+    """正文允许引用示例，只有末尾唯一的独立结果块能驱动工作台。"""
+    text = ANSI.sub("", raw.decode("utf-8-sig")).replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    clean = _FENCED_EXAMPLE.sub(lambda m: " " * len(m[0]), text)
+    markers = list(_RESULT_MARKER.finditer(clean))
+    if (len(markers) != 2 or [m[1] for m in markers] != ["<WB_RESULT>", "</WB_RESULT>"]
+            or markers[1].end() != len(clean) or not text.endswith("</WB_RESULT>")):
+        raise ValueError("答复末尾必须有且仅有一个完整的 <WB_RESULT> 结果块")
+    payload = text[markers[0].end():markers[1].start()].strip(" \t\n").encode("utf-8")
+    result = parse_strict_json_object(payload, max_bytes=len(payload))
+    if step == "IMPLEMENT":
+        required = ("action", "summary")
+    elif step == "REVIEW":
+        required = ("verdict", "coverage", "escalate", "evidence", "summary")
+    else:
+        raise ValueError(f"未知的回执步骤 {step}")
+    missing = [key for key in required if key not in result]
+    if missing:
+        raise ValueError(f"缺少字段 {'、'.join(missing)}")
+    if result.keys() - required:
+        raise ValueError(f"回执仅允许字段 {'、'.join(required)}")
+    if not isinstance(result["summary"], str) or not result["summary"].strip():
+        raise ValueError("summary 必须是非空字符串")
+    if step == "IMPLEMENT":
+        if result["action"] not in ("DONE", "NEED_DECISION"):
+            raise ValueError("action 只能为 DONE 或 NEED_DECISION")
+        return result
+    verdict = result["verdict"]
+    if verdict not in ("PASS", "REJECT", "BLOCKED"):
+        raise ValueError("未知的审查裁决")
+    if result["coverage"] not in ("FULL", "NONE"):
+        raise InvalidVerdict(verdict, "coverage 只能为 FULL 或 NONE")
+    if verdict == "PASS" and result["coverage"] != "FULL":
+        raise InvalidVerdict(verdict, "所有 PASS 必须声明 coverage 为 FULL")
+    if verdict == "BLOCKED" and result["coverage"] != "NONE":
+        raise InvalidVerdict(verdict, "BLOCKED 的 coverage 必须为 NONE")
+    if result["escalate"] != "NONE" and not (verdict == "REJECT" and result["escalate"] == "DESIGN_RISK"):
+        raise InvalidVerdict(verdict, "只有 REJECT 可将 escalate 设为 DESIGN_RISK")
+    if result["evidence"] != "NONE" and not (verdict == "BLOCKED" and result["evidence"] == "REGRESSION"):
+        raise InvalidVerdict(verdict, "只有 BLOCKED 可将 evidence 设为 REGRESSION")
+    return result
 
 
 def stop_tree(proc, diagnostics):
@@ -293,6 +308,7 @@ class SubprocessRunner:
                                  f"timeout {timeout_sec}s")
         error = None
         if proc.returncode:
+            from .context import tail
             error = f"exit={proc.returncode}\n{tail(diagnostics)}\n{tail(stdout)}"
         actual = codex_model(diagnostics) if protocol == "codex" else None
         if not error and protocol == "agy":
@@ -310,10 +326,12 @@ class ManualRunner:
         packet = output_file.with_name(f"{key}_manual_packet.md")
         rid = packet.parent.parent.name
         if step == "REVIEW":
-            instruction = (f"只读审查。将包含末尾裁决的完整答复以 UTF-8 保存到 {output_file} 。"
+            instruction = (f"只读审查。将包含末尾 <WB_RESULT> 裁决块的完整答复以 UTF-8 保存到 {output_file} 。"
                            "如果客户端不能写该目录，请使用者复制回执。")
         else:
-            instruction = "仅在上述工作区实施。不要改动工作台目录，不需要另写交接文件。"
+            instruction = ("仅在上述工作区实施。Agent 不得改动工作台目录。正常完成无需回执。"
+                           "仅在请求人工决定时，由使用者将末尾含 NEED_DECISION 的完整 <WB_RESULT> 答复"
+                           f"以 UTF-8 保存到 {output_file} 。")
         with packet.open("x", encoding="utf-8", newline="\n") as f:
             f.write(f"# {rid} · {packet.parent.name} · {step}\n\n工作区 {workdir}\n\n"
                     f"请在新会话中使用 {model or '客户端当前模型'}。\n\n{instruction}\n\n"

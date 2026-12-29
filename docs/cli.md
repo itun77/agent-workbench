@@ -38,6 +38,7 @@ wb stats
 | `wb run <编号> --from <implement\|test\|review>` | 暂停后从指定阶段重新执行 |
 | `wb run <编号> --runner <名> [--model <名>]` | 在允许切换的状态下临时切换当前阶段执行器或模型 |
 | `wb run <编号> --allow-scope-override --reason "<理由>"` | 越界暂停后，单次放行当前越界文件清单 |
+| `wb run <编号> --from implement --reason "<人工决定>"` | 仅在 need_decision 暂停后，按原任务继续实施。可加 `--runner gui_manual` 人工接管 |
 | `wb run <编号> --reason "<理由>"` | 外部进程中断暂停后，确认原进程已停止并继续 |
 | `wb approve <编号> --reason "<理由>"` | 人工放行当前任务（不可绕过失败测试） |
 | `wb rollback <编号> [--to-start]` | 显式回滚到当前任务起点（FINAL 回滚到最后完成快照）；加 `--to-start` 回到运行起点 |

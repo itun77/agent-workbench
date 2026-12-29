@@ -84,7 +84,7 @@ class DeliveryTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         program = fixture.engine / "fake client.py"
-        program.write_text("""
+        program.write_text(f"""
 from pathlib import Path
 import sys
 mode = sys.argv[1]
@@ -93,11 +93,11 @@ if mode == 'IMPLEMENT':
     assert 'HEADER implement' in text
     Path('a.txt').write_text('done')
     print('PRIVATE IMPLEMENTATION NOTES')
+    print({test_engine.impl_reply(summary="done")!r})
 else:
     assert 'HEADER review' in text and 'PRIVATE IMPLEMENTATION NOTES' not in text
     assert '+done' in text
-    print('VERDICT: PASS')
-    print('SUMMARY: correct')
+    print({test_engine.review_reply(summary="correct")!r})
 """, encoding="utf-8")
         conf = fixture.engine / "config.toml"
         code = conf.read_text(encoding="utf-8").replace('runner = "gui_manual"', 'runner = "local"')
@@ -408,7 +408,7 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
 
                 flow.fake.actions = [
                     lambda f=flow, w=writer: (w(f), "ok")[1],
-                    "COVERAGE: FULL\n" + test_engine.PASS,
+                    test_engine.PASS,
                 ]
                 code, paused_env, _ = self._cli_json(
                     ["run", rid, "--json"], root=flow.engine, home=flow.home, factory=flow.fake.factory,
@@ -435,7 +435,7 @@ append_once(root, dict(project=sys.argv[2], run_id=rid, tasks={}, status="DONE")
                     f.put("out/result.json", json.dumps({"repaired": name, "ok": True}, ensure_ascii=False))
                     return "repaired"
 
-                flow.fake.actions = [repair_impl, "COVERAGE: FULL\n" + test_engine.PASS]
+                flow.fake.actions = [repair_impl, test_engine.PASS]
                 code, done_env, _ = self._cli_json(
                     ["run", rid, "--from", "implement", "--json"],
                     root=flow.engine, home=flow.home, factory=flow.fake.factory,
@@ -482,9 +482,9 @@ if mode == "IMPLEMENT":
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({{"ok": True, "stage": "final", "marker": {result_sentinel!r}}}, ensure_ascii=False), encoding="utf-8")
     print("PRIVATE_RUNNER_STDOUT")
+    print({test_engine.impl_reply(summary="done")!r})
 else:
-    print("VERDICT: PASS")
-    print("SUMMARY: cross process verified")
+    print({test_engine.review_reply(summary="cross process verified")!r})
 """, encoding="utf-8")
 
         conf = fixture.engine / "config.toml"
