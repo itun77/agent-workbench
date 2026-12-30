@@ -138,6 +138,8 @@ def check_model(value):
 
 def load_config(root: Path = ENGINE_ROOT, home: Path | None = None):
     cfg = _table(Path(root) / "config.toml")
+    # 预审策略只信任本机私有配置，仓库不能提供默认规则或例外。
+    cfg.pop("preflight", None)
     local = resolve_home(home) / "config.local.toml"
     try:
         info = local.lstat()

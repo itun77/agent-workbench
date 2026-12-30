@@ -26,6 +26,23 @@ wb stats
 
 > 默认拒绝脏工作区；仅在了解已有未提交改动并明确批准后使用 `wb init --tasks <草稿> --allow-dirty`。不同终端可用同一编号续跑，同一 Git 仓库的关联 worktree 共享占用锁。
 
+## 任务单独立预审（可选）
+
+```bash
+wb preflight tasks.json
+wb preflight tasks.json --requirements requirements.md --profile codex
+```
+
+命令先执行任务单校验，再由独立审查会话只读核对业务规则、任务划分、验收方法及返工风险。默认使用当前 `review` 角色，若为 GUI 人工模式，请用 `--profile` 选择可用的自动审查组合。预审只使用组合中的审查角色，不改变后续运行配置。
+
+预审只从本机用户数据目录的 `~/.agent-workbench/config.local.toml` 读取 `[preflight.privacy]`。用字符串数组 `exact_names`、`prefixes`、`suffixes`、`contains` 分别设置完整名称、前缀、后缀和包含片段，至少配置一项有效拦截条件。可选的 `allow_names` 只豁免完全匹配的单个路径段。逐段匹配忽略大小写，不扫描文件正文。规则缺失、为空或格式不合法时，预审在调用审查者前停止。规则不写入提示词和凭证，不用于正式审查或回归对照。
+
+任务单、项目规则、引用的设计文档和可选的原始需求均须为 UTF-8 普通文件，单份上限 1 MiB，路径不得经过链接或联接点。原始需求和设计文档不能空白，也不能与任务单或彼此内容重复。没有独立需求或设计依据时，需求覆盖标为未核实。材料超出执行器预算时直接报错，不截断。
+
+审查者在临时副本中查看工作区快照（包括未提交且未被忽略的改动），同时收到上述材料及测试命令。预审使用临时 Git 索引和对象目录，结束后清理。凭证中的 `tree` 用于比对快照标识，不保证可以从原仓库恢复未提交内容。预审不执行项目测试、不改写任务单、不占用运行锁，也不限制 `wb init`。
+
+报告保存到 `~/.agent-workbench/preflights/<记录目录>/report.md`。`PASS` 和完整覆盖（`"coverage":"FULL"`）的 `REJECT` 另存 `receipt.json`，记录材料摘要、快照、模型及结论，供核对本次审查依据。凭证不代表人工批准。`BLOCKED` 或未完整覆盖的 `REJECT` 只保存报告；执行失败或回执无效时不签发凭证，已产出的原始输出或诊断日志保留到 `failed-*` 目录供排查。
+
 ## 常用子命令
 
 | 命令 | 说明 |
@@ -33,6 +50,7 @@ wb stats
 | `wb skill [--json]` | 输出内置规划规程、当前合并生效的默认角色与可用 profiles 及最小示例任务单 |
 | `wb schema` | 输出任务单 JSON Schema |
 | `wb validate <file> [--json]` | 结合项目配置校验任务单草稿 |
+| `wb preflight <file> [--requirements <file>] [--profile <名>]` | 独立预审任务单，输出结论和报告路径 |
 | `wb init --tasks <file> [--allow-dirty] [--request-id <id>] [--json]` | 固化任务单、建立起点快照并分配运行编号（支持按项目请求号幂等去重） |
 | `wb run <编号> [--profile <名>] [--json]` | 启动或续跑；`--profile` 仅在首次启动时绑定角色组合 |
 | `wb run <编号> --from <implement\|test\|review>` | 暂停后从指定阶段重新执行 |
@@ -53,7 +71,7 @@ wb stats
 | --- | --- |
 | `0` | 命令执行成功（或运行到达终态） |
 | `1` | 参数、配置、校验或运行时错误 |
-| `2` | 运行已暂停（`PAUSED`），按 `wb status <编号>` 提示处理 |
+| `2` | 预审结论为 `REJECT` 或 `BLOCKED`，或正式运行已暂停（`PAUSED`） |
 | `3` | 等待人工交接（`WAITING_MANUAL`） |
 
 所有恢复动作均以 `wb status <编号>` 打印的可用命令为准。

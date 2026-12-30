@@ -109,6 +109,11 @@ class InvalidVerdict(ValueError):
 
 def parse_result(raw: bytes, step: str) -> dict:
     """正文允许引用示例，只有末尾唯一的独立结果块能驱动工作台。"""
+    return parse_report(raw, step)[1]
+
+
+def parse_report(raw: bytes, step: str) -> tuple[str, dict]:
+    """按同一边界拆出展示正文和经过校验的正式回执。"""
     text = ANSI.sub("", raw.decode("utf-8-sig")).replace("\r\n", "\n").replace("\r", "\n").rstrip()
     clean = _FENCED_EXAMPLE.sub(lambda m: " " * len(m[0]), text)
     markers = list(_RESULT_MARKER.finditer(clean))
@@ -117,6 +122,10 @@ def parse_result(raw: bytes, step: str) -> dict:
         raise ValueError("答复末尾必须有且仅有一个完整的 <WB_RESULT> 结果块")
     payload = text[markers[0].end():markers[1].start()].strip(" \t\n").encode("utf-8")
     result = parse_strict_json_object(payload, max_bytes=len(payload))
+    return text[:markers[0].start()].rstrip(), _validate_result(result, step)
+
+
+def _validate_result(result, step):
     if step == "IMPLEMENT":
         required = ("action", "summary")
     elif step == "REVIEW":

@@ -337,6 +337,15 @@ class SnapshotTests(GitFixture):
         self.assertEqual((self.root / "a.txt").read_text(), "keep my edit")
         self.assertEqual((external / "note.md").read_bytes(), b"external")
 
+    def test_formal_exports_still_accept_ordinary_source_modules(self):
+        self.put("src/secrets.py", "def demo(): return 1")
+        tree = self.snapshots()
+        with tempfile.TemporaryDirectory() as tmp:
+            review = self.snap.review_copy(tree, Path(tmp))
+            control, _ = self.snap.regression_copy(tree, tree, [], Path(tmp))
+            for folder in (review, control):
+                self.assertTrue((folder / "src/secrets.py").is_file())
+
     def test_review_copy_and_fingerprint(self):
         from src.git_ops import tree_fingerprint
         self.put("skip.local", "ignored")

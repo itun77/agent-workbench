@@ -16,6 +16,7 @@ from .engine import (Engine, RequestConflict, RequestUnavailable, TERMINAL, TRAN
                      read_state, validate_request_id)
 from .lock import Busy, RepoLock
 from .models import Blocked, Reason as R
+from .preflight import run_preflight
 from .report import run_snapshot, statistics, validate_delivery, validate_plan_utf8
 from .runners import make_runner
 from .ui import (BOLD, CYAN, DIM, GREEN, Progress, RED, RESET, YELLOW,
@@ -299,7 +300,7 @@ def show(s, *, home: Path | None = None, show_lock=False, stream=None):
 RUN_ID_RE = re.compile(r"[0-9]{8}-[0-9]{3,}")
 _GIT_OID_RE = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 KNOWN_COMMANDS = frozenset({
-    "skill", "schema", "validate", "init", "run", "approve", "rollback", "abort", "status", "stats", "result",
+    "skill", "schema", "validate", "preflight", "init", "run", "approve", "rollback", "abort", "status", "stats", "result",
 })
 
 
@@ -863,6 +864,10 @@ def parser(*, include_json=True):
     validate.add_argument("file", type=Path)
     if include_json:
         validate.add_argument("--json", action="store_true", dest="as_json")
+    preflight = subs.add_parser("preflight", help="独立只读预审任务单，不初始化运行")
+    preflight.add_argument("file", type=Path)
+    preflight.add_argument("--requirements", type=Path, help="原始需求说明文件（UTF-8）")
+    preflight.add_argument("--profile", help="仅使用该组合的审查角色")
     init = subs.add_parser("init")
     init.add_argument("--tasks", type=Path, required=True)
     init.add_argument("--allow-dirty", action="store_true")
@@ -940,6 +945,10 @@ def main(argv=None, *, root: Path = ENGINE_ROOT, home: Path | None = None, facto
             load_config(root, data_home)
             project, plan = validate_tasks(args["file"].resolve(), root, data_home)
             print(project.name, project.workspace, len(plan.tasks), "项任务校验通过")
+        elif action == "preflight":
+            code, text = run_preflight(root, data_home, factory or make_runner, **args)
+            _write_text(sys.stdout, text)
+            return code
         elif action == "init":
             s = engine.init(args["tasks"].resolve(), args["allow_dirty"], request_id=args["request_id"])
             if engine.reused:

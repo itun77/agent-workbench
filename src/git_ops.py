@@ -6,6 +6,7 @@ import re
 import shutil
 import stat
 import subprocess
+from copy import copy
 from pathlib import Path, PurePosixPath
 
 from .config import checked_path, is_link, matches
@@ -82,6 +83,7 @@ def _file_digest(path: Path) -> str | None:
 class Repository:
     def __init__(self, workspace: Path):
         self.root = workspace.resolve(strict=True)
+        self._object_dir = None
         self._git_bin = _git_executable()
         # Windows 回退时 which 的结果未必是实际执行的文件，不能用它缓存版本。
         git_bin = self._git_bin
@@ -112,6 +114,11 @@ class Repository:
 
     def git(self, *args, index=None, data=None, allow_detached=False):
         env = child_env()
+        if self._object_dir is not None:
+            env["GIT_OBJECT_DIRECTORY"] = str(self._object_dir)
+            # Git 支持带引号的备用对象目录，路径中的列表分隔符也按字面处理。
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = json.dumps(
+                (self.common_dir / "objects").as_posix(), ensure_ascii=False)
         if index is not None:
             env["GIT_INDEX_FILE"] = str(index.absolute())
         cmd = [self._git_bin, "--no-optional-locks", "--literal-pathspecs", "-C", str(self.root),
@@ -197,13 +204,19 @@ def tree_fingerprint(root: Path):
 
 
 class Snapshots:
-    def __init__(self, repo: Repository, run: Path, max_mb: int):
-        self.repo = repo
+    def __init__(self, repo: Repository, run: Path, max_mb: int, *, preflight_private=None):
+        self._private = preflight_private
+        temporary = preflight_private is not None
         run = run.resolve(strict=True)
-        if (not re.fullmatch(r"[0-9]{8}-[0-9]{3,}", run.name)
+        if ((not temporary and not re.fullmatch(r"[0-9]{8}-[0-9]{3,}", run.name))
                 or run.is_relative_to(repo.root) or repo.root.is_relative_to(run)):
             raise ValueError("运行目录无效")
-        self.prefix = f"refs/wb/{run.name}/"
+        # 预审新增对象仅供本次快照、检出及复核使用，不改变原仓库或其他调用者。
+        self.repo = copy(repo) if temporary else repo
+        if temporary:
+            self.repo._object_dir = run / "objects"
+            self.repo._object_dir.mkdir()
+        self.prefix = None if temporary else f"refs/wb/{run.name}/"
         self.limit = max_mb * 1024 * 1024
         self.last_backup_seq = None
         self._snapshot_cache: tuple[str, str] | None = None
@@ -223,9 +236,16 @@ class Snapshots:
         return self.repo.git(*args, index=self.index, data=data)
 
     def _check_sizes(self):
+        if self.prefix is None:
+            # --modified 可能读取已跟踪文件，先只列索引中的路径。
+            for name in _paths(self._git("ls-files", "--cached", "-z")):
+                if self._private(name) and (self.repo.root / name).is_file():
+                    raise ValueError("审查副本不允许敏感文件")
         raw = self._git("ls-files", "--others", "--modified", "--exclude-standard", "-z")
         large = []
         for name in set(_paths(raw)):
+            if self._private is not None and self._private(name) and (self.repo.root / name).is_file():
+                raise ValueError("审查副本不允许敏感文件")
             # 删除、以及父目录已被文件替换的条目都可能出现在 --modified 中。
             path = self.repo.root
             for part in name.rstrip("/").split("/"):
@@ -241,9 +261,11 @@ class Snapshots:
                     large.append(name)
         if large:
             raise Blocked(Reason.LARGE, str(sorted(large)))
-        return bool(raw)
+        return raw
 
     def pin(self, label, tree):
+        if self.prefix is None:
+            raise ValueError("临时审查快照不能写入运行引用")
         if not re.fullmatch(r"start|tested|[TR][1-9][0-9]*_(?:done|rejected)|backup_[1-9][0-9]*", label):
             raise ValueError("快照标签不合法")
         self._git("update-ref", self.prefix + label, _tree(tree))
@@ -304,7 +326,11 @@ class Snapshots:
                 if label is not None:
                     self.pin(label, tree)
                 return tree
-        self._git("add", "-A")
+        if self.prefix is not None:
+            self._git("add", "-A")
+        elif dirty:
+            # 限定候选路径。文件可能在检查后变成同名目录，导出前仍需复查实际条目。
+            self._git("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=dirty)
         entries = self._git("ls-files", "-s", "-z").split(b"\0")
         if any(item.startswith(b"160000 ") for item in entries):
             self._snapshot_cache = None
@@ -317,6 +343,8 @@ class Snapshots:
         return tree
 
     def backup(self, tree):
+        if self.prefix is None:
+            raise ValueError("临时审查快照不能创建运行备份")
         prefix = self.prefix + "backup_"
         refs = self._git("for-each-ref", "--format=%(refname)", prefix + "*").decode("ascii")
         seq = max((int(ref.removeprefix(prefix)) for ref in refs.splitlines()), default=0) + 1
@@ -526,6 +554,10 @@ class Snapshots:
     def _export_index(self, index, workspace, label):
         for row in _paths(self.repo.git("ls-files", "-s", "-z", index=index)):
             info, path = row.split("\t", 1)
+            if self._private is not None:
+                if self._private(path) or not info.startswith(("100644 ", "100755 ")):
+                    raise ValueError("预审副本不允许链接或敏感文件")
+                continue
             name = Path(path).name.casefold()
             if (not info.startswith(("100644 ", "100755 ")) or
                     (name.startswith(".env") and name != ".env.example") or
