@@ -3735,6 +3735,23 @@ class ReviewRuleTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             parse_result(raw, "REVIEW")
 
+    def test_implement_prompt_reassesses_previous_fixes_within_scope(self):
+        template = (ENGINE_ROOT / "prompts/implement.md").read_text(encoding="utf-8")
+        for rule in ("以最终验收结果为目标", "运用第一性原理", "不追求单轮修改量最小",
+                     "先复现，再查明根因", "不默认前次修复必须保留", "重新评估修复方向",
+                     "在已确认方案和授权范围内合并、简化或替换本任务前次实现",
+                     "不覆盖无关既有内容", "不得自行调整方案", "需要人工决定时填 NEED_DECISION"):
+            self.assertIn(rule, template)
+
+    def test_review_prompt_checks_root_cause_without_expanding_rejection_criteria(self):
+        template = (ENGINE_ROOT / "prompts/review.md").read_text(encoding="utf-8")
+        for rule in ("以最终验收结果为目标", "运用第一性原理", "沿实际执行路径核对",
+                     "核查是否消除根因", "同一机制下与当前任务相关的其他触发路径",
+                     "不得仅凭实现复杂、存在更优设计或未经证实的假设判定阻塞",
+                     "复审时对照上次驳回与本轮证据", "有证据表明同类 P0/P1 反复出现，或",
+                     "已确认原方案无法满足验收、继续修复必须改变设计或任务划分"):
+            self.assertIn(rule, template)
+
     def test_review_prompt_template_specifies_severity_and_protocol(self):
         real_template = (ENGINE_ROOT / "prompts/review.md").read_text(encoding="utf-8")
         for token in ("P0", "P1", "P2/P3", "BLOCKED", "删除或削弱有效测试必须驳回",
