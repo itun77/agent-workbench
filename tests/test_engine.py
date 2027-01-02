@@ -283,7 +283,8 @@ full = {argv(final)}
         self.assertIn("复用现有隔离模块", self.calls[1][-1])
         self.assertTrue(all("need_decision" not in item["execution_errors"]
                             for item in statistics(self.home, "demo")[0]["implementation"]))
-        for call in self.calls[2:]:
+        self.assertIn("复用现有隔离模块", self.calls[2][-1])
+        for call in self.calls[3:]:
             self.assertNotIn("复用现有隔离模块", call[-1])
 
     def test_decision_followup_keeps_design_after_size_confirmation(self):
@@ -296,11 +297,10 @@ full = {argv(final)}
         self.assertEqual((s["current_step"], s["pause_reason"]), ("TEST", "need_decision"))
         s = self.execute(from_step="implement", reason="接受当前规模")
         self.assertEqual(s["status"], "DONE")
-        prompt = self.calls[2][-1]
-        for text in ("是否扩展结构？", "保留原结构", "接受当前规模"):
-            self.assertEqual(prompt.count(text), 1, text)
-            self.assertNotIn(text, self.calls[-1][-1])
-        self.assertLess(prompt.index("保留原结构"), prompt.index("接受当前规模"))
+        for prompt in (self.calls[2][-1], self.calls[-1][-1]):
+            for text in ("是否扩展结构？", "保留原结构", "接受当前规模"):
+                self.assertEqual(prompt.count(text), 1, text)
+            self.assertLess(prompt.index("保留原结构"), prompt.index("接受当前规模"))
 
     def test_decision_followup_manual_request_precedes_switch(self):
         self.init()
@@ -362,6 +362,9 @@ full = {argv(final)}
         s = self.execute(from_step="implement", reason="两个入口都复用原规则")
         self.assertEqual(s["status"], "DONE")
         self.assertIn("两个入口都复用原规则", self.calls[4][-1])
+        self.assertIn("两个入口都复用原规则", self.calls[5][-1])
+        self.assertIn("入口 A", self.calls[5][-1])
+        self.assertEqual(self.calls[5][-1].count("共同原因"), 2)  # 人工请求和最近一份驳回原文
         reviews = [e for e in s["tasks"]["T1"]["history"] if e["step"] == "REVIEW"]
         self.assertEqual([e["review_mode"] for e in reviews], ["full", "incremental", "incremental"])
         self.assertGreater(reviews[1]["cumulative_diff_bytes"], reviews[1]["diff_bytes"])
@@ -3325,7 +3328,7 @@ full = {argv(final)}
         self.assertEqual(done["status"], "DONE")
         self.assertEqual(self.calls[-2][-1].count("如何处理边界？"), 1)
         self.assertEqual(self.calls[-2][-1].count("沿用原规则"), 1)
-        self.assertNotIn("沿用原规则", self.calls[-1][-1])
+        self.assertEqual(self.calls[-1][-1].count("沿用原规则"), 1)
 
     @patch("src.engine.run_test", passing_suite)
     def test_tampered_receipt_blocks_implement(self):
@@ -3775,6 +3778,48 @@ class ContextTests(unittest.TestCase):
                          acceptance=["新值正确"])
         task = dict(status="PENDING", scope_extra=[], history=[], tested_tree=None, evidence=[])
         self.state = dict(global_constraints=["避免改接口"], task_order=["T1"], tasks={"T1": task})
+
+    def _prompt(self, role):
+        from src import context
+
+        return context.build(self.engine, self.folder, role, f"prompts/{role}.md",
+                             self.state, self.task, {}, b"", b"", "")[0]
+
+    def test_shared_design_and_decision_rollback(self):
+        self.state["design_doc"] = "docs/plan.md"
+        self.state["tasks"]["T1"]["history"] = [
+            dict(step="DECISION", request="旧请求", override_reason="旧决定"),
+            dict(step="REVIEW", verdict="REJECT", summary="已撤销"),
+            dict(step="ROLLBACK"),
+        ]
+        for role in ("implement", "review"):
+            prompt = self._prompt(role)
+            self.assertIn("docs/plan.md", prompt)
+            self.assertNotIn("旧决定", prompt)
+            self.assertNotIn("已撤销", prompt)
+
+    def test_review_only_bounded_history_excludes_latest_receipt(self):
+        import hashlib
+
+        history = self.state["tasks"]["T1"]["history"]
+        for n in range(1, 5):
+            history.append(dict(step="REVIEW", verdict="REJECT", seq=n, summary=f"早期问题{n}"))
+        history.append(dict(step="REVIEW", verdict="REJECT", seq=5, summary="长摘要\n续行" + "甲" * 5000))
+        history.append(dict(step="REVIEW", verdict="BLOCKED", seq=6, summary="旧阻塞"))
+        receipt = self.folder / "T1/07_review.md"
+        receipt.parent.mkdir()
+        receipt.write_bytes(review_reply("REJECT", "最近问题").encode())
+        history.append(dict(step="REVIEW", verdict="REJECT", seq=7, summary="最近问题", coverage="FULL",
+                            output="T1/07_review.md", output_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest()))
+        review = self._prompt("review")
+        self.assertNotIn("早期问题1", review)
+        self.assertNotIn("早期问题2", review)
+        self.assertLess(review.index("早期问题3"), review.index("早期问题4"))
+        self.assertIn("长摘要 续行", review)
+        self.assertLessEqual(review.count("甲"), 160)
+        self.assertNotIn("旧阻塞", review)
+        self.assertEqual(review.count("最近问题"), 1)
+        self.assertNotIn("长摘要", self._prompt("implement"))
 
     def test_prompt_puts_evidence_before_patch(self):
         import hashlib

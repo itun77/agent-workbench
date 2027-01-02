@@ -97,7 +97,14 @@ def checked_path(root: Path, name: str) -> Path:
     return root / name
 
 
+def is_sensitive_file(path: str) -> bool:
+    name = Path(path).name.casefold()
+    return ((name.startswith(".env") and name != ".env.example") or
+            name.startswith("credentials") or name.endswith((".pem", ".key", ".p12", ".pfx")))
+
+
 def read_design(workspace: Path, name: str) -> bytes:
+    _require(not is_sensitive_file(name), "方案文档不允许敏感文件")
     path = checked_path(workspace, name)
     _require(path.is_file(), f"方案文件不存在 {name}")
     return path.read_bytes()

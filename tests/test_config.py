@@ -31,6 +31,13 @@ class ConfigTests(unittest.TestCase):
         text = text.replace("/path/to/demo", path.as_posix())
         (self.home / f"projects/{name}.toml").write_text(text, encoding="utf-8")
 
+    def test_design_rejects_sensitive_names_before_reading(self):
+        for name in ("docs/.ENV.dev", "credentials-demo.txt", "demo.PEM", "demo.key", "demo.p12", "demo.pfx"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "敏感"):
+                read_design(self.workspace, name)
+        (self.workspace / ".env.example").write_bytes(b"example")
+        self.assertEqual(read_design(self.workspace, ".env.example"), b"example")
+
     def test_examples_and_schema(self):
         schema = json.loads((ENGINE_ROOT / "schema/tasks.v1.schema.json").read_bytes())
         self.assertFalse(schema["additionalProperties"])

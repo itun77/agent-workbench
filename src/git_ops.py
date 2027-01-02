@@ -9,7 +9,7 @@ import subprocess
 from copy import copy
 from pathlib import Path, PurePosixPath
 
-from .config import checked_path, is_link, matches
+from .config import checked_path, is_link, is_sensitive_file, matches
 from .models import Baseline, Blocked, Reason
 
 # 仅对常见结构化数据/结果文件在审查超限时自动折叠，源码与文档保持完整交付。
@@ -160,7 +160,14 @@ class Repository:
         if current.index_fingerprint != baseline.index_fingerprint:
             raise Blocked(Reason.INDEX, "暂存内容已变化")
 
+    def check_tracked_names(self, index=None):
+        # status 和 ls-files --modified 都可能读取已跟踪文件的内容。
+        for name in _paths(self.git("ls-files", "--cached", "-z", index=index)):
+            if is_sensitive_file(name):
+                raise ValueError(f"索引中不允许敏感文件 {name}")
+
     def check_clean(self, design_doc=None):
+        self.check_tracked_names()
         # 禁用重命名折叠，保证原路径和新路径分别接受检查。
         raw = self.git("status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z")
         dirty = [item[3:] for item in _paths(raw) if item[3:] != design_doc]
@@ -241,10 +248,15 @@ class Snapshots:
             for name in _paths(self._git("ls-files", "--cached", "-z")):
                 if self._private(name) and (self.repo.root / name).is_file():
                     raise ValueError("审查副本不允许敏感文件")
+        elif self._snapshot_cache is None or _file_digest(self.index) != self._snapshot_cache[0]:
+            self.repo.check_tracked_names(self.index)
         raw = self._git("ls-files", "--others", "--modified", "--exclude-standard", "-z")
         large = []
         for name in set(_paths(raw)):
-            if self._private is not None and self._private(name) and (self.repo.root / name).is_file():
+            if self._private is None:
+                if is_sensitive_file(name):
+                    raise ValueError(f"快照不允许敏感文件 {name}")
+            elif self._private(name) and (self.repo.root / name).is_file():
                 raise ValueError("审查副本不允许敏感文件")
             # 删除、以及父目录已被文件替换的条目都可能出现在 --modified 中。
             path = self.repo.root
@@ -326,8 +338,19 @@ class Snapshots:
                 if label is not None:
                     self.pin(label, tree)
                 return tree
-        if self.prefix is not None:
-            self._git("add", "-A")
+        if dirty and self.prefix is not None:
+            # git add 的路径可匹配整个目录。逐文件更新临时索引，避免收集检查后出现的子项。
+            files, directories = bytearray(), bytearray()
+            for name in _paths(dirty):
+                if name.endswith("/"):
+                    raise ValueError("临时索引中存在不支持的 gitlink")
+                paths = directories if (self.repo.root / name).is_dir() else files
+                paths.extend(os.fsencode(name) + b"\0")
+            if directories:
+                # 文件已被同名目录替换，旧文件只从临时索引移除。
+                self._git("update-index", "--force-remove", "-z", "--stdin", data=bytes(directories))
+            if files:
+                self._git("update-index", "--add", "--remove", "--replace", "-z", "--stdin", data=bytes(files))
         elif dirty:
             # 限定候选路径。文件可能在检查后变成同名目录，导出前仍需复查实际条目。
             self._git("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=dirty)
@@ -558,10 +581,7 @@ class Snapshots:
                 if self._private(path) or not info.startswith(("100644 ", "100755 ")):
                     raise ValueError("预审副本不允许链接或敏感文件")
                 continue
-            name = Path(path).name.casefold()
-            if (not info.startswith(("100644 ", "100755 ")) or
-                    (name.startswith(".env") and name != ".env.example") or
-                    name.startswith("credentials") or name.endswith((".pem", ".key", ".p12", ".pfx"))):
+            if not info.startswith(("100644 ", "100755 ")) or is_sensitive_file(path):
                 raise ValueError(f"{label}不允许链接或敏感文件 {path}")
         self.repo.git("checkout-index", "--all", "--prefix=" + workspace.as_posix() + "/", index=index)
 

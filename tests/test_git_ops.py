@@ -151,6 +151,50 @@ class GitCommandTests(GitFixture):
 
 
 class SnapshotTests(GitFixture):
+    def test_tracked_sensitive_name_stops_before_content_checks(self):
+        oid = self.git("rev-parse", "HEAD:a.txt").decode()
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{oid},demo.KEY")
+        (self.root / "demo.KEY").touch()
+        repo = Repository(self.root)
+        snap = Snapshots(repo, self.run, max_mb=1)
+        for check in (repo.check_clean, snap.snapshot):
+            with self.subTest(check=check.__name__), patch.object(repo, "git", wraps=repo.git) as git:
+                with self.assertRaisesRegex(ValueError, "敏感"):
+                    check()
+                for call in git.call_args_list:
+                    self.assertNotIn(call.args[0], ("status", "add", "update-index"))
+                    self.assertNotIn("--modified", call.args)
+
+    def test_snapshot_rejects_new_sensitive_name_before_storing_objects(self):
+        (self.root / "credentials.local").touch()  # 使用夹具中已有的忽略规则
+        self.put(".env.example", "example")
+        start = self.snapshots()
+        self.assertTrue(self.snap.path_exists_in_tree(start, ".env.example"))
+        self.assertFalse(self.snap.path_exists_in_tree(start, "credentials.local"))
+        before = self.git("count-objects", "-v")
+        (self.root / "credentials-demo.txt").touch()
+        with self.assertRaisesRegex(ValueError, "敏感"):
+            self.snap.snapshot()
+        self.assertEqual(self.git("count-objects", "-v"), before)
+
+    def test_snapshot_only_collects_checked_paths(self):
+        start = self.snapshots()
+        self.put("a.txt", "changed")
+        self.put("swap", "file")
+        check = self.snap._check_sizes
+
+        def after_check():
+            paths = check()
+            (self.root / "swap").rename(self.base / "previous")
+            self.put("swap/late.txt", "unchecked child")
+            self.put("late.txt", "unchecked sibling")
+            return paths
+
+        with patch.object(self.snap, "_check_sizes", after_check):
+            tree = self.snap.snapshot()
+        self.assertEqual(self.snap.changes(start, tree), {"a.txt": "M"})
+        self.assertEqual(set(self.snap.changes(tree, self.snap.snapshot())), {"late.txt", "swap/late.txt"})
+
     def test_dirty_baseline_two_tasks_and_backup(self):
         self.put("a.txt", "staged\n")
         self.git("add", "a.txt")
@@ -358,8 +402,11 @@ class SnapshotTests(GitFixture):
             before = tree_fingerprint(copy)
             (copy / "extra.txt").write_text("x", encoding="utf-8")
             self.assertNotEqual(tree_fingerprint(copy), before)
-        self.put(".env", "SECRET=1")
-        bad_tree = self.snap.snapshot()
+        # 直接构造历史树，单独验证导出保护，不经过新的快照前置检查。
+        oid = self.git("rev-parse", "HEAD:a.txt").decode()
+        idx = self.run / "historical.index"
+        self.repo.git("update-index", "--add", "--cacheinfo", f"100644,{oid},demo.pem", index=idx)
+        bad_tree = self.repo.git("write-tree", index=idx).decode().strip()
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "敏感文件"):
                 self.snap.review_copy(bad_tree, Path(tmp))
@@ -603,7 +650,7 @@ class SnapshotTests(GitFixture):
         with self.assertRaisesRegex(Blocked, "head_moved"):
             self.repo.check(self.baseline)
 
-        # 工作区无变更时重复 snapshot() 应跳过 add/write-tree；改动或外部改写 tmp.index 立即失效
+        # 工作区无变更时重复 snapshot() 应跳过 update-index/write-tree；改动或外部改写 tmp.index 立即失效
         snap_calls = []
         real_snap_git = self.snap._git
 
@@ -618,7 +665,8 @@ class SnapshotTests(GitFixture):
             self.put("a.txt", "mutated\n")
             changed = self.snap.snapshot()
             self.assertNotEqual(changed, start)
-            self.assertIn("add", snap_calls)
+            self.assertIn("update-index", snap_calls)
+            self.assertNotIn("add", snap_calls)
             self.assertIn("write-tree", snap_calls)
 
         # 外部重置 tmp.index 即使工作区无变化也须重算

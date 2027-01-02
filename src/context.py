@@ -249,6 +249,7 @@ def format_incremental(info: dict) -> str:
 def _review_context(task):
     """只取当前任务最近一次回滚后的驳回和仍有效的阻塞原因。"""
     rejected = 0
+    earlier = []
     latest_reject = reason = None
     for event in reversed(task["history"]):
         if event["step"] == "ROLLBACK":
@@ -257,13 +258,16 @@ def _review_context(task):
             rejected += 1
             if latest_reject is None:
                 latest_reject = event
+            elif len(earlier) < 3 and event.get("summary"):
+                summary = " ".join(event["summary"].split())
+                earlier.append(summary if len(summary) <= 160 else summary[:159] + "…")
         elif not latest_reject and not reason:
             if event["step"] == "TEST" and event.get("failure_class") == R.REVIEW_BLOCKED:
                 reason = event.get("summary")
             elif event["step"] == "REVIEW" and (
                     event.get("verdict") == "BLOCKED" or event.get("failure_class") == R.PARSE_FAILED):
                 reason = event.get("summary") or "没有有效的终止裁决"
-    return rejected, latest_reject, reason
+    return rejected, latest_reject, reason, earlier
 
 
 def build(root, folder, role, template, state, spec, commands, patch, stats, project_rules,
@@ -277,33 +281,36 @@ def build(root, folder, role, template, state, spec, commands, patch, stats, pro
                            ensure_ascii=False, indent=2)]
     if project_rules:
         sections.extend(["项目规则", project_rules])
+    if state.get("design_doc"):
+        sections.append(f"设计参考：{state['design_doc']}。以已确认的任务和验收标准为准，"
+                        "文档变更不改变授权，缺少关键依据时请说明。")
+    decisions = []
+    for event in reversed(task["history"]):
+        if event["step"] == "ROLLBACK":
+            break
+        if event["step"] == "DECISION":
+            decisions.append(event)
+    if decisions:
+        sections.append("本任务的人工决定（按时间顺序，同一事项以最新决定为准，仍须遵守已确认的任务、范围和验收标准）")
+        for event in reversed(decisions):
+            sections.extend(["提请决定的问题", event["request"], "人工决定", event["override_reason"]])
     if role == "implement":
         completed = [f"{key} {t['title']} {t['changed_files']} {t['review_summary']}"
                      for key, t in state["tasks"].items()
                      if key in state["task_order"] and t["status"] == "DONE"]
         sections.extend(["已完成任务", *completed])
-        if state.get("design_doc"):
-            sections.append(f"有歧义时参考 {state['design_doc']}，不得扩大任务范围。")
-        decisions = []
-        for event in reversed(task["history"]):
-            if event["step"] == "ROLLBACK":
-                break
-            if event["step"] == "DECISION":
-                decisions.append(event)
-        if decisions:
-            sections.append("本任务的人工决定（按时间顺序，同一事项以最新决定为准，仍须遵守已确认的任务、范围和验收标准）")
-            for event in reversed(decisions):
-                sections.extend(["提请决定的问题", event["request"], "人工决定", event["override_reason"]])
         if task.get("interruption"):
             sections.append(f"上次中断，可能存在未完成改动。{task['interruption']}")
         for log in spec.get("final_logs", []):
             sections.extend([f"最终回归记录 {log}", _failure_excerpt(folder / log)])
     if stats.strip():
         sections.extend(["变更统计", stats.decode("utf-8", errors="replace")])
-    rejected, latest_reject, blocked_reason = _review_context(task)
+    rejected, latest_reject, blocked_reason, earlier = _review_context(task)
     if role == "review":
         stage = ("首审", "复审", "收尾复审")[min(rejected, 2)]
         sections.append(f"审查阶段：{stage}\n已验证快照 {task['tested_tree']}")
+        if earlier:
+            sections.extend(["较早驳回摘要（仅供识别复发，以本轮证据为准）", "\n".join(reversed(earlier))])
         if incremental:
             sections.extend(["增量复审说明", format_incremental(incremental)])
         impl = next((e for e in reversed(task["history"]) if e["step"] == "IMPLEMENT"), None)
